@@ -24,7 +24,7 @@ typedef unsigned int u32;
 #define KC (KG+KL)
 static int kG=KG,kL=KL;
 #define TIME_LIMIT 4.82
-#define WALL_EXTRA 1.18
+#define WALL_EXTRA 2.68
 static int N,M;
 static ll L0,Bud,Qsum;
 static int OO[SZ],PI[SZ],PO[SZ];

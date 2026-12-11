@@ -84,6 +84,82 @@ if len(txt.encode()) + txt.count('\n') >= 65536 or len(txt.encode()) >= 64000:
 # source keeps the original layout, comments, and debugging branches.
 if len(txt.encode()) + txt.count('\n') >= 65536 or len(txt.encode()) >= 64000:
     txt = re.sub(r'^\t{2,}', '\t', txt, flags=re.M)
+# Remove indentation and arithmetic spacing between operands only if needed.
+# Leave literals and preprocessor lines intact.
+if len(txt.encode()) + txt.count('\n') >= 65536 or len(txt.encode()) >= 64000:
+    lines = []
+    for line in txt.split('\n'):
+        if not line.lstrip().startswith('#') and '"' not in line and "'" not in line:
+            line = re.sub(r'(?<=[\w)\]]) ([/%]) (?=[\w(])', r'\1', line.lstrip())
+        lines.append(line)
+    txt = '\n'.join(lines)
+# Fold adjacent statements in the submission copy if further space is needed.
+# A semicolon or brace already separates tokens. Keep preprocessor and literal
+# lines, including all continued macro bodies, on their own lines.
+if len(txt.encode()) + txt.count('\n') >= 65536 or len(txt.encode()) >= 64000:
+    lines = []
+    ordinary = False
+    continued = False
+    for line in txt.split('\n'):
+        safe = bool(line) and not continued and not line.lstrip().startswith('#') and '"' not in line and "'" not in line
+        continued = line.endswith(chr(92))
+        if safe:
+            for token in ('?', ':', '>>', '<<'):
+                line = line.replace(' ' + token + ' ', token)
+            line = line.replace('{ ', '{').replace(' }', '}')
+        if ordinary and safe and lines[-1].endswith((';', '{', '}')) and len(lines[-1]) + len(line) <= 180:
+            lines[-1] += line
+        else:
+            lines.append(line)
+        ordinary = safe and not continued
+    txt = '\n'.join(lines)
+# Use short spellings only if the generated copy still exceeds the upload
+# limit. Match complete tokens after the includes and keep literals untouched.
+header, marker, code = txt.partition('\ntypedef long long ll;')
+tokens = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\b[A-Za-z_]\w*\b')
+shorten = (('double', 'db_'), ('static', 'ZS'), ('return', 'ZR'), ('int', 'ZI'),
+           ('prefO', 'ZO'), ('prefP', 'ZP'), ('perm', 'ZQ'))
+# Further aliases are used only when the original release spellings exceed the size limit.
+extra = (
+    'continue', 'unsigned', 'float', 'setState', 'bestPerm', 'sizeof', 'elapsed',
+    'curCost', 'incoming', 'const', 'edgeLoss', 'hasPrec', 'limitLoss', 'while',
+    'haveDual', 'copyOrder', 'threshold', 'hasWin', 'inline',
+)
+shorten += tuple((word, f'Z{i:02d}') for i, word in enumerate(extra))
+# Optional aliases for the cyclic exchange search. Macro expansion keeps the
+# compiler input identical to the corresponding development identifiers.
+cycle_words = (
+    'pStart sStart bestOutW best pos scale u32 ewf memcpy trial start noteBest rnd32 '
+    'invBe blockedThreshold objective bestInW depth getBit refineFragments gBestTot '
+    'required stampCur fragmentLen nCandP nCandS arcValue fullEval slack choices '
+    'collect hiDepth sAdj candPW candSW charge gOfThr gainEdge pAdj reach right '
+    'tmpBuf width validExchange lpAg bestF fsAg loDepth refineWindow searchWindow '
+    'windowLambda slL '
+).split()
+cycle_aliases = 'HA HB HC HD HE HF HG HH HI HJ HK HL HM HN HO HP HQ HR HS HT HU HV HW HX HY HZ Ha Hb Hc Hd He Hf Hg Hh Hi Hj Hk Hl Hm Hn Ho Hp Hq Hr Hs Ht Hu Hv Hw Hx Hy Hz'.split()
+shorten += tuple(zip(cycle_words, cycle_aliases))
+# Additional token aliases for edge centering, in the packed submission only.
+center_words = (
+    'void', 'size_t', 'costMode', 'outgoing', 'incomingBias', 'remaining',
+    'samples', 'cutPos', 'mask', 'haveBest', 'outgoingBias', 'chosen', 'break',
+    'readInt', 'else', 'centeredRanks', 'applyExchange', 'reverse', 'previous',
+    'inPos', 'joinEpoch', 'inversionBudget', 'likelihood', 'improved', 'inBuf',
+    'placed', 'offset', 'tryExchange', 'weakestEdge', 'costDescent',
+)
+shorten += tuple((word, f"J{i:02d}") for i, word in enumerate(center_words))
+for original, alias in shorten:
+    if len(txt.encode()) + txt.count('\n') < 65536 and len(txt.encode()) < 64000:
+        break
+    assert marker and alias not in tokens.findall(txt)
+    code = tokens.sub(lambda m: alias if m[0] == original else m[0], code)
+    header += '\n#define ' + alias + ' ' + original
+    txt = header + marker + code
+# If the added search exceeds the limit, shorten three existing aliases.
+# Only match complete tokens, preserving string and character literals.
+if len(txt.encode()) + txt.count('\n') >= 65536 or len(txt.encode()) >= 64000:
+    compact = {'ZI': 'Z', 'db_': 'X', 'ZS': 'Y'}
+    assert not set(compact.values()).intersection(tokens.findall(txt))
+    txt = tokens.sub(lambda m: compact.get(m[0], m[0]), txt)
 # Check the judge limit even if line endings become CR LF.
 assert len(txt.encode()) + txt.count('\n') < 65536, 'too long with CR LF: %d bytes' % (len(txt.encode()) + txt.count('\n'))
 assert len(txt.encode()) < 64000, 'too long for Codeforces: %d bytes' % len(txt.encode())

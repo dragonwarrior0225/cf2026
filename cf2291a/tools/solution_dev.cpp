@@ -1,4 +1,4 @@
-/* Codeforces 2291A. C11/C++17. Development source: tools/solution_dev.cpp. */
+/* CF 2291A. See tools/solution_dev.cpp. */
 /* Notes (development file only)
  * Codeforces 2291 A - Multi-Agent Collaboration Routing (scored optimisation problem)
  * Common subset of C and C++ (gcc -O2 -std=c11 ... -lm, or g++ -O2 -std=c++17 and later).
@@ -39,18 +39,34 @@
  *    pairs with the best reduced value per agent, plus the 4 best among the agents standing near.  When the
  *    matrices show row / column effects, the chains also judge pairs by their reduced value.
  *    After the probe, compare the cost of moving each agent into each of 24 position bands.
- *    Use the cheapest shared band to reprice each possible adjacency and recompute the assignment.
+ *    Propagate incoming and outgoing costs through two candidate edges in each
+ *    band. Price x->y with an incoming continuation at x and an outgoing
+ *    continuation at y, then recompute the assignment and candidate lists.
  *    Save near-best orders during the main run. In the final polish, two orders that scheduled
  *    the same prefix set may exchange continuations. Dynamic programming accounts for the
  *    connecting arc and exact accumulated tokens. Verify the reconstructed order and its score.
- * 6. Exact polish where most pairs of agents are ordered by precedence or windows (the annealing cannot make
- *    the compound moves such orders need): dynamic programme of Balas and Simonetti around the best order - the
- *    best order in which nobody moves K or more places, exact for windows, precedence and cost, K growing from 8
- *    to 28 with the layers cut to the best states - before and after the final quench.
+ *    When proposing repairs, sometimes sample three installed arcs and choose the
+ *    least attractive one at the assignment prices. Keep more uniform proposals
+ *    on instances with strongly correlated forward and reverse gains.
+ * 6. Where most job pairs have a fixed order, search a band of the incumbent
+ *    order with Balas and Simonetti's dynamic program. Rank each prefix by
+ *    the value of its complete reference-order continuation. If time runs out,
+ *    reconstruct promising partial paths, append their remaining jobs, and
+ *    compare feasible complete orders using the original scoring function.
  * 7. All sums are exact integers (S, R, Q in thousandths, cost in 64 bits); the answer is re-checked against
  *    the original input before printing.
  * 8. Time: the judge counts processor time; under Windows, where clock() is real time, the processor time of
  *    the process is read (GetProcessTimes), and the real time is capped as well.
+ * 9. After the original schedule, refine intervals of intact route fragments.
+ *    Also compare the incumbent against saved routes. Cut where their arcs differ,
+ *    then optimize the order of fragments between their common prefix sets.
+ *    Compare feasible complete routes with the exact objective before replacing the incumbent.
+ * 10. On constrained instances with strong reciprocal gains, use directed segment
+ *     reversals during annealing and widen the candidate lists.
+ * 11. Speed (same search, more of it per second): the first successor / last predecessor of an agent are kept as
+ *    agent ids, so an exchange updates them from its shorter block only; rows visit only the list entries they
+ *    use; the weakest pair of a stretch is found with SSE2 where available; a chain row skips exchanges that can neither close
+ *    the chain nor become its best continuation; a row whose limits leave no third cut lists nothing.
  *
  */
 #include <stdio.h>
@@ -58,19 +74,24 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 typedef long long ll;
 typedef unsigned long long ull;
 typedef unsigned int u32;
 
+#define CLEAR(array) memset((array),0,sizeof(array))
 #define SZ 512              /* row length of the weight table, > N + 1 */
 #define MAXM 5008
-#define KG 8                /* candidate neighbours kept per agent: best over all agents ... */
+#define KG 16                /* candidate neighbours kept per agent: best over all agents ... */
 #define KL 4                /* ... and best among the agents that currently stand near */
 #define KC (KG + KL)
-static int kG = KG, kL = KL;
+static int reciprocal;  /* strong forward/reverse gain correlation */
+static int kG = 8, kL = KL;
 #define TIME_LIMIT 4.82     /* seconds of processor time used out of 5 */
-#define WALL_EXTRA 1.18     /* ... but never more than TIME_LIMIT + WALL_EXTRA seconds of real time */
+#define WALL_EXTRA 2.68     /* Wall-time allowance above each CPU deadline, shared by all search phases. */
 
 /* ------------------------------------------------------------------ instance */
 static int N, M;
@@ -99,19 +120,19 @@ typedef struct { unsigned long lo, hi; } WinFt;
 extern void *winProc(void) __asm__("GetCurrentProcess");
 extern int winTimes(void *, WinFt *, WinFt *, WinFt *, WinFt *) __asm__("GetProcessTimes");
 #endif
-static double wallExtra = WALL_EXTRA;
+
 static double elapsed(void) {
     double w;
 #ifdef LOCAL
     if (gVirt > 0) return (double)(gIter + (limWork >> limSh)) / gVirt;
 #endif
-    w = (double)(clock() - clk0) / (double)CLOCKS_PER_SEC;
+    w = (double)(clock() - clk0) / CLOCKS_PER_SEC;
 #ifdef _WIN64
     {
         WinFt a, b, k, u;
         if (winTimes(winProc(), &a, &b, &k, &u)) {
             double c = (((double)k.hi + (double)u.hi) * 4294967296.0 + (double)k.lo + (double)u.lo) * 1e-7;
-            return c > w - wallExtra ? c : w - wallExtra;
+            return c > w - WALL_EXTRA ? c : w - WALL_EXTRA;
         }
     }
 #endif
@@ -221,11 +242,11 @@ static void preprocess(void) {
     /* transitive reduction: u->v is redundant when v is reachable from another successor of u */
     for (i = 0; i < N; i++) {
         ull un[8]; int e;
-        memset(un, 0, sizeof(un));
+        CLEAR(un);
         for (e = rs[i]; e < rs[i + 1]; e++) for (w = 0; w < 8; w++) un[w] |= reach[ra[e]][w];
         for (e = rs[i]; e < rs[i + 1]; e++) if (!getBit(un, ra[e])) { ku[m2] = i; kv[m2] = ra[e]; m2++; }
     }
-    memset(sStart, 0, sizeof(sStart)); memset(pStart, 0, sizeof(pStart));
+    CLEAR(sStart); CLEAR(pStart);
     for (i = 0; i < m2; i++) { sStart[ku[i] + 1]++; pStart[kv[i] + 1]++; }
     for (i = 0; i < N; i++) { sStart[i + 1] += sStart[i]; pStart[i + 1] += pStart[i]; }
     memcpy(fillp, sStart, sizeof(sStart));
@@ -305,10 +326,38 @@ static void fullEval(const int *p, ll *G, ll *E, ll *C) {
 static double objective(ll G, ll E, ll C) {
     return log((double)(Qsum + G) + 1e-9) - (double)C * invB - 2e-6 * (double)E;
 }
+static inline double arcValue(u32 weight,double scale) {
+    return (weight>>12)*scale-2e-6*(weight&4095);
+}
+/* For a tour through the dummy endpoint, every job contributes one
+ * outgoing and one incoming arc. Subtracting job-specific row and column
+ * constants changes which arcs look weak, while canceling in a complete move. */
+static double outgoingBias[SZ], incomingBias[SZ];
+static int centeredRanks;
+static void estimateBias(double scale) {
+    double total = 0, squares = 0, between = 0;
+    for (int x = 0; x < N; x++) for (int y = 0; y < N; y++) if (x != y) {
+        double v = arcValue(W[x * SZ + y], scale);
+        outgoingBias[x] += v;
+        incomingBias[y] += v;
+        total += v;
+        squares += v * v;
+    }
+    double avg = total / (N * (N - 1));
+    for (int x = 0; x < N; x++) {
+        double out = outgoingBias[x] / (N - 1) - avg;
+        double in = incomingBias[x] / (N - 1) - avg;
+        between += out * out + in * in;
+        outgoingBias[x] = 0.8 * out;
+        incomingBias[x] = 0.8 * in;
+    }
+    double spread = squares - total * avg;
+    centeredRanks = spread > 0 && between * (N - 1) > 0.16 * spread;
+}
 static void fillLW(void) {
     int x, y, p;
     if (costMode) {
-        if (lwKind != 0) { memset(LW, 0, sizeof(LW)); memset(LWT, 0, sizeof(LWT)); lwKind = 0; }
+        if (lwKind != 0) { CLEAR(LW); CLEAR(LWT); lwKind = 0; }
         for (p = 0; p <= N; p++) ewf[p] = 0;
         return;
     }
@@ -318,7 +367,12 @@ static void fillLW(void) {
         for (x = 0; x < N; x++) {
             const u32 *w = W + x * SZ;
             float *o = LW + x * SZ;
-            for (y = 0; y < N; y++) o[y] = (float)((double)(w[y] >> 12) * lam - 2e-6 * (double)(w[y] & 4095));
+            if(centeredRanks){
+                double out=outgoingBias[x];
+                for(y=0;y<N;y++)o[y]=(float)(arcValue(w[y],lam)-out-incomingBias[y]);
+                o[N]=LWT[N*SZ+x]=(float)-out;
+                LW[N*SZ+x]=LWT[x*SZ+N]=(float)-incomingBias[x];
+            }else for (y = 0; y < N; y++) o[y] = (float)(arcValue(w[y],lam));
         }
         for (x = 0; x < N; x += 16) for (y = 0; y < N; y += 16) {
             int x1 = x + 16 < N ? x + 16 : N, y1 = y + 16 < N ? y + 16 : N, u, v;
@@ -333,8 +387,7 @@ static inline int lwStale(void) {
     return d > 0.01 * ((double)(Qsum + gRef) + 1.0);
 }
 static void refreshF(void) {
-    double qg = (double)(Qsum + curG) + 1e-9;
-    curF = costMode ? -(double)curCost * invB : log(qg) - (double)curCost * invB - 2e-6 * (double)curE;
+    curF = costMode ? -(double)curCost * invB : objective(curG, curE, curCost);
     slack = costMode ? 1e300 : (double)(Bud - curCost);
 }
 static void precPlaces(void);
@@ -357,39 +410,45 @@ static void setState(const int *ord) {
     precPlaces();
     bkFix(1, N);
 }
+static void copyOrder(int *to,const int *from) {
+    memcpy(to,from,(N+2)*sizeof(*to));
+}
 static inline void noteBest(void) {
     if (slack < 0) return;
-    if (!haveBest || curF > bestF) { haveBest = 1; bestF = curF; memcpy(bestPerm, perm, sizeof(int) * (size_t)(N + 2)); }
+    if (!haveBest || curF > bestF) { haveBest = 1; bestF = curF; copyOrder(bestPerm, perm); }
 }
 
 /* exchange of the adjacent blocks [i..j] and [j+1..k] */
 static int hasPrec, hasWin, hasCons;      /* are there precedence pairs / position windows / any of the two */
-/* place of the first direct successor / of the last direct predecessor of every agent (N+1 / 0: none) */
-static int fsPos[SZ + 1], lpPos[SZ + 1];
+/* the first direct successor / the last direct predecessor of every agent in the present order, as agent ids
+   (N / N + 1: none; pos[N] = N + 1 and pos[N + 1] = 0, so pos[fsAg[u]] and pos[lpAg[w]] are always places).
+   Kept as ids, they change only when two agents that both follow (precede) the same agent swap their order. */
+static int fsAg[SZ + 1], lpAg[SZ + 1];
 static void precRefS(int u) {
-    int e, f = N + 1;
-    for (e = sStart[u]; e < sStart[u + 1]; e++) { int q = pos[sAdj[e]]; if (q < f) f = q; }
-    fsPos[u] = f;
+    int e, f = N + 1, a = N;
+    for (e = sStart[u]; e < sStart[u + 1]; e++) { int s = sAdj[e], q = pos[s]; if (q < f) { f = q; a = s; } }
+    fsAg[u] = a;
 }
 static void precRefP(int w) {
-    int e, l = 0;
-    for (e = pStart[w]; e < pStart[w + 1]; e++) { int q = pos[pAdj[e]]; if (q > l) l = q; }
-    lpPos[w] = l;
+    int e, l = 0, a = N + 1;
+    for (e = pStart[w]; e < pStart[w + 1]; e++) { int s = pAdj[e], q = pos[s]; if (q > l) { l = q; a = s; } }
+    lpAg[w] = a;
 }
 static void precPlaces(void) {
     int x;
+    pos[N] = N + 1; pos[N + 1] = 0;
     for (x = 0; x < N; x++) { precRefS(x); precRefP(x); }
 }
-/* the agent v has moved from place o to its present place (all places are up to date already) */
-static inline void precMoved(int v, int o) {
+/* the agent v has moved to the left / to the right past other agents (all places are up to date already) */
+static inline void precMovedL(int v) {
     int t = pos[v], e;
-    if (t < o) {
-        for (e = pStart[v]; e < pStart[v + 1]; e++) { int u = pAdj[e]; if (t < fsPos[u]) fsPos[u] = t; }
-        for (e = sStart[v]; e < sStart[v + 1]; e++) { int w = sAdj[e]; if (lpPos[w] == o) precRefP(w); }
-    } else {
-        for (e = sStart[v]; e < sStart[v + 1]; e++) { int w = sAdj[e]; if (t > lpPos[w]) lpPos[w] = t; }
-        for (e = pStart[v]; e < pStart[v + 1]; e++) { int u = pAdj[e]; if (fsPos[u] == o) precRefS(u); }
-    }
+    for (e = pStart[v]; e < pStart[v + 1]; e++) { int u = pAdj[e]; if (t < pos[fsAg[u]]) fsAg[u] = v; }
+    for (e = sStart[v]; e < sStart[v + 1]; e++) { int w = sAdj[e]; if (lpAg[w] == v) precRefP(w); }
+}
+static inline void precMovedR(int v) {
+    int t = pos[v], e;
+    for (e = sStart[v]; e < sStart[v + 1]; e++) { int w = sAdj[e]; if (t > pos[lpAg[w]]) lpAg[w] = v; }
+    for (e = pStart[v]; e < pStart[v + 1]; e++) { int u = pAdj[e]; if (fsAg[u] == v) precRefS(u); }
 }
 static int validExchange(int i, int j, int k) {
     int lenL = j - i + 1, lenR = k - j, p, e;
@@ -400,14 +459,14 @@ static int validExchange(int i, int j, int k) {
     if (!hasPrec) return 1;
     if (lenL <= lenR) {
         for (p = i; p <= j; p++) {
-            int u = perm[p], f = fsPos[u];
+            int u = perm[p], f = pos[fsAg[u]];
             if (f > k) continue;
             if (f > j) return 0;
             for (e = sStart[u]; e < sStart[u + 1]; e++) { int q = pos[sAdj[e]]; if (q > j && q <= k) return 0; }
         }
     } else {
         for (p = j + 1; p <= k; p++) {
-            int v = perm[p], l = lpPos[v];
+            int v = perm[p], l = pos[lpAg[v]];
             if (l < i) continue;
             if (l <= j) return 0;
             for (e = pStart[v]; e < pStart[v + 1]; e++) { int q = pos[pAdj[e]]; if (q >= i && q <= j) return 0; }
@@ -434,9 +493,9 @@ static void applyExchange(int i, int j, int k) {
     }
     if (hasWin) bkFix(i, k);
     if (hasPrec) {
-        int m = i + lenR;
-        for (p = i; p < m; p++) precMoved(perm[p], p + lenL);
-        for (p = m; p <= k; p++) precMoved(perm[p], p - lenR);
+        int m = i + lenR;                 /* the order changes only between the two blocks: the shorter one is enough */
+        if (lenR <= lenL) { for (p = i; p < m; p++) precMovedL(perm[p]); }
+        else { for (p = m; p <= k; p++) precMovedR(perm[p]); }
     }
 }
 /* carry out the exchange (already found acceptable and valid); dC is its exact cost change */
@@ -476,7 +535,7 @@ static void swapLight(int a, int b, double dC) {
     u32 wn = W[A * SZ + y] + W[y * SZ + Cn] + W[Dp * SZ + x] + W[x * SZ + Fn];
     double dO = dOO[y] - dOO[x], dP = dPI[y] - dPI[x];
     perm[a] = y; perm[b] = x; pos[y] = a; pos[x] = b;
-    if (hasPrec) { precMoved(y, b); precMoved(x, a); }
+    if (hasPrec) { precMovedL(y); precMovedR(x); }
     ewf[a - 1] = LW[A * SZ + y]; ewf[a] = LW[y * SZ + Cn]; ewf[b - 1] = LW[Dp * SZ + x]; ewf[b] = LW[x * SZ + Fn];
     for (p = a; p < b; p++) { prefO[p] += dO; prefP[p] += dP; }
     slL[a] = a - lo0[y]; slR[a] = hi0[y] - a; slL[b] = b - lo0[x]; slR[b] = hi0[x] - b;
@@ -498,7 +557,7 @@ static int trySwap(int a, int b) {
     if (b == a + 1) return tryExchange(a, a, b);
     x = perm[a]; y = perm[b]; dist = b - a;
     if (slR[a] < dist || slL[b] < dist) return 0;
-    if (hasPrec && (fsPos[x] <= b || lpPos[y] >= a)) return 0;
+    if (hasPrec && (pos[fsAg[x]] <= b || pos[lpAg[y]] >= a)) return 0;
     sOM = prefO[b - 1] - prefO[a]; sPM = prefP[b - 1] - prefP[a];
     dC = (dPI[x] - dPI[y]) * sOM + (dOO[y] - dOO[x]) * sPM + dOO[y] * dPI[x] - dOO[x] * dPI[y];
     if (dC > 0) { nUp++; if (dC > slack) { nBlk++; return 0; } }
@@ -554,7 +613,7 @@ static double limC = 0;                  /* running mean of (steps of the outwar
 static int limM(int p, int q, int *kHiOut, int *iLoOut) {
     int L = q - 1 - p, kHi = N, iLo = 1, t, e;
     if (hasWin) { if (slL[q] < L) kHi = q - 1; if (slR[p] < L) iLo = p + 1; }
-    if (hasPrec) { if (lpPos[perm[q]] > p) kHi = q - 1; if (fsPos[perm[p]] < q) iLo = p + 1; }
+    if (hasPrec) { if (pos[lpAg[perm[q]]] > p) kHi = q - 1; if (pos[fsAg[perm[p]]] < q) iLo = p + 1; }
     if (kHi < q && iLo > p) return 0;
     for (t = p + 1; t < q; t++) {
         if (hasWin) {
@@ -562,7 +621,7 @@ static int limM(int p, int q, int *kHiOut, int *iLoOut) {
             if (p + 1 - slL[t] > iLo) iLo = p + 1 - slL[t];
         }
         if (hasPrec) {
-            int u = perm[t], f = fsPos[u], l = lpPos[u];
+            int u = perm[t], f = pos[fsAg[u]], l = pos[lpAg[u]];
             if (f <= kHi) {
                 if (f < q) { f = N + 1; for (e = sStart[u]; e < sStart[u + 1]; e++) { int z = pos[sAdj[e]]; if (z >= q && z < f) f = z; } }
                 if (f - 1 < kHi) kHi = f - 1;
@@ -600,7 +659,7 @@ static inline int okA(int k) {
         LIM_ADD(1); rSteps++;
         if (hasWin && slL[t] < rL) { aStop = 1; return 0; }
         if (hasPrec) {
-            int w = perm[t], l = lpPos[w], e;
+            int w = perm[t], l = pos[lpAg[w]], e;
             if (l > rP) {
                 if (l < rQ) { aStop = 1; return 0; }
                 for (e = pStart[w]; e < pStart[w + 1]; e++) { int z = pos[pAdj[e]]; if (z > rP && z < rQ) { aStop = 1; return 0; } }
@@ -619,7 +678,7 @@ static inline int okC(int i) {
         LIM_ADD(1); rSteps++;
         if (hasWin && slR[t] < rL) { cStop = 1; return 0; }
         if (hasPrec) {
-            int v = perm[t], f = fsPos[v], e;
+            int v = perm[t], f = pos[fsAg[v]], e;
             if (f < rQ) {
                 if (f > rP) { cStop = 1; return 0; }
                 for (e = sStart[v]; e < sStart[v + 1]; e++) { int z = pos[sAdj[e]]; if (z > rP && z < rQ) { cStop = 1; return 0; } }
@@ -638,8 +697,8 @@ static int limB(int p, int q) {
     if (hasWin) { if (p - slR[q] > jLo) jLo = p - slR[q]; if (q - 1 + slL[p] < jHi) jHi = q - 1 + slL[p]; }
     if (hasPrec) {
         int y = perm[q], x = perm[p];
-        if (fsPos[y] <= p) { int l = 0; for (e = sStart[y]; e < sStart[y + 1]; e++) { int z = pos[sAdj[e]]; if (z <= p && z > l) l = z; } if (l > jLo) jLo = l; }
-        if (lpPos[x] >= q) { int f = N + 1; for (e = pStart[x]; e < pStart[x + 1]; e++) { int z = pos[pAdj[e]]; if (z >= q && z < f) f = z; } if (f - 1 < jHi) jHi = f - 1; }
+        if (pos[fsAg[y]] <= p) { int l = 0; for (e = sStart[y]; e < sStart[y + 1]; e++) { int z = pos[sAdj[e]]; if (z <= p && z > l) l = z; } if (l > jLo) jLo = l; }
+        if (pos[lpAg[x]] >= q) { int f = N + 1; for (e = pStart[x]; e < pStart[x + 1]; e++) { int z = pos[pAdj[e]]; if (z >= q && z < f) f = z; } if (f - 1 < jHi) jHi = f - 1; }
     }
     if (jLo > jHi) return 0;
     bLo = jLo; bHi = jHi; bA = q - 1; bB = p + 1; wA = q - 1; wB = p + 1;
@@ -655,7 +714,7 @@ static inline int okB(int j) {
             if (j - bA <= bB - j - 1) {
                 while (bA < j) {
                     int t = ++bA, z = bMaxS[t - 1], u = perm[t];
-                    if (fsPos[u] <= bP) for (e = sStart[u]; e < sStart[u + 1]; e++) { int w = pos[sAdj[e]]; if (w <= bP && w > z) z = w; }
+                    if (pos[fsAg[u]] <= bP) for (e = sStart[u]; e < sStart[u + 1]; e++) { int w = pos[sAdj[e]]; if (w <= bP && w > z) z = w; }
                     bMaxS[t] = z;
                     LIM_ADD(1);
                     if (z > j) return 0;
@@ -663,7 +722,7 @@ static inline int okB(int j) {
             } else {
                 while (bB > j + 1) {
                     int t = --bB, m = bMinP[t + 1], v = perm[t];
-                    if (lpPos[v] >= bQ) for (e = pStart[v]; e < pStart[v + 1]; e++) { int w = pos[pAdj[e]]; if (w >= bQ && w < m) m = w; }
+                    if (pos[lpAg[v]] >= bQ) for (e = pStart[v]; e < pStart[v + 1]; e++) { int w = pos[pAdj[e]]; if (w >= bQ && w < m) m = w; }
                     bMinP[t] = m;
                     LIM_ADD(1);
                     if (m <= j) return 0;
@@ -692,14 +751,18 @@ static int ckB(int j) { int r = okB(j); if (chkLim) { chkN++; if (r != validExch
 #define okC ckC
 #define okB ckB
 #endif
-#define MAXC 64
+#ifdef LOCAL
+#define MAXC (2 * KC + 2 * SZ + 16)
+#else
+#define MAXC (2 * KC + 16)
+#endif
 static int cI[MAXC], cJ[MAXC], cK[MAXC], cM[MAXC];
 static double cD[MAXC], cC[MAXC], cWt[MAXC];
 static float cE1[MAXC], cE2[MAXC], cE3[MAXC];
 static int stampA[SZ + 2], stampB[SZ + 2], stampCur;
 /* a swap of the agents at the places a < b - 1: nobody else changes his place.  Listed with cJ = -1. */
 #define PUT_S(aa, bb) { int a_ = (aa), b_ = (bb), u_ = perm[a_], v_ = perm[b_], dist = b_ - a_; \
-    if ((!hasWin || (slR[a_] >= dist && slL[b_] >= dist)) && (!hasPrec || (fsPos[u_] > b_ && lpPos[v_] < a_))) { \
+    if ((!hasWin || (slR[a_] >= dist && slL[b_] >= dist)) && (!hasPrec || (pos[fsAg[u_]] > b_ && pos[lpAg[v_]] < a_))) { \
         double dC = (dPI[u_] - dPI[v_]) * (prefO[b_ - 1] - prefO[a_]) + (dOO[v_] - dOO[u_]) * (prefP[b_ - 1] - prefP[a_]) + dOO[v_] * dPI[u_] - dOO[u_] * dPI[v_]; \
         cI[n] = a_; cJ[n] = -1; cK[n] = b_; cC[n] = dC; \
             cD[n] = (double)LW[perm[a_ - 1] * SZ + v_] + (double)LW[v_ * SZ + perm[a_ + 1]] + (double)LW[perm[b_ - 1] * SZ + u_] + (double)LW[u_ * SZ + perm[b_ + 1]] \
@@ -725,8 +788,8 @@ static int putBsw(int n, int i1, int i2, int a) {
         int u = perm[i1 + t], v = perm[i2 + t];
         if (slR[i1 + t] < d || slL[i2 + t] < d) return n;
         if (hasPrec) {
-            if (fsPos[u] <= j2) for (e = sStart[u]; e < sStart[u + 1]; e++) { int z = pos[sAdj[e]]; if (z > j1 && z <= j2) return n; }
-            if (lpPos[v] >= i1) for (e = pStart[v]; e < pStart[v + 1]; e++) { int z = pos[pAdj[e]]; if (z >= i1 && z < i2) return n; }
+            if (pos[fsAg[u]] <= j2) for (e = sStart[u]; e < sStart[u + 1]; e++) { int z = pos[sAdj[e]]; if (z > j1 && z <= j2) return n; }
+            if (pos[lpAg[v]] >= i1) for (e = pStart[v]; e < pStart[v + 1]; e++) { int z = pos[pAdj[e]]; if (z >= i1 && z < i2) return n; }
         }
     }
     OC = prefO[j1] - prefO[i1 - 1]; PC = prefP[j1] - prefP[i1 - 1]; OA = prefO[j2] - prefO[i2 - 1]; PA = prefP[j2] - prefP[i2 - 1];
@@ -744,9 +807,36 @@ static int inG = 4, inL = 2;
 /* Third cuts are also tried at the weakest edge within badW places beyond the nearest ones: where runs of agents
  * that fit together meet (teams, clusters), a cut between two runs costs little, and a whole run can move. */
 static int badW = 24;
-#define LSKIP(t, ng) (swaps != 1 && ((t) < (ng) ? (t) >= inG : (t) - (ng) >= inL))
+/* list entries used by a row: all of them in the guided step, the first inG global and the first inL local ones in a chain */
+#define LSPLIT(n, ng) { a1 = (n); b0 = b1 = 0; if (swaps != 1) { int g_ = (ng); if (g_ > (n)) g_ = (n); a1 = inG < g_ ? inG : g_; b0 = g_; b1 = g_ + inL < (n) ? g_ + inL : (n); } }
+#define LLOOP for (r = 0; r < 2; r++) for (t = r ? b0 : 0; t < (r ? b1 : a1); t++)
+/* Index of the smallest value in v[a..b]. Reverse scans break ties at the right end. */
+static inline int weakestEdge(const float *v, int a, int b, int reverse) {
+    const float *w = v + a;
+    int n = b - a + 1, i, k = -1;
+    float mv = 1e30f;
+#ifdef __SSE2__
+    if (n >= 8) {
+        __m128 m = _mm_loadu_ps(w);
+        for (i = 4; i + 4 <= n; i += 4) m = _mm_min_ps(m, _mm_loadu_ps(w + i));
+        m = _mm_min_ps(m, _mm_loadu_ps(w + n - 4));
+        m = _mm_min_ps(m, _mm_shuffle_ps(m, m, 0x4E));
+        m = _mm_min_ps(m, _mm_shuffle_ps(m, m, 0x11));
+        int step = reverse ? -4 : 4;
+        for (i = reverse ? n-4 : 0; i >= 0 && i+4 <= n; i += step) {
+            unsigned z = (unsigned)_mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(w+i),m));
+            if (z) return a+i+(reverse ? 31-__builtin_clz(z) : __builtin_ctz(z));
+        }
+        mv = _mm_cvtss_f32(m);
+        for (i += reverse ? 3 : 0; i >= 0 && i < n; i += reverse ? -1 : 1)
+            if (w[i] == mv) return a+i;
+    }
+#endif
+    for(int h=0;h<n;h++){i=reverse?n-1-h:h;if(w[i]<mv){mv=w[i];k=a+i;}}
+    return k;
+}
 static int rowEnum(int x, int y, double wxy, int swaps) {
-    int p = pos[x], q = pos[y], n = 0, t;
+    int p = pos[x], q = pos[y], n = 0, t, r, a1, b0, b1;
     double base;
     if (q == p + 1) return 0;
     stampCur++;
@@ -780,30 +870,32 @@ static int rowEnum(int x, int y, double wxy, int swaps) {
         for (t = 0; t < 3 && p - t >= 1; t++) PUT_C(p - t, inB[perm[p - t - 1]], outC[perm[p - t]])
         if (hasCons && aStop && cStop && aV < q && cV > p) { nb = 0; nc = 0; }   /* no block exchange; a swap may do */
         else if (badW > 0) {
-            int k, kb = -1, lim = q + badW;
-            float mv = 1e30f;
+            int kb, lim = q + badW;
             if (lim > N) lim = N;
-            for (k = q + 3; k <= lim; k++) if (ewf[k] < mv) { mv = ewf[k]; kb = k; }
+            kb = weakestEdge(ewf, q + 3, lim, 0);
             if (kb >= 0) PUT_A(kb, inB[perm[kb]], outC[perm[kb + 1]])
-            kb = -1; mv = 1e30f; lim = p - badW;
+            lim = p - badW;
             if (lim < 1) lim = 1;
-            for (k = p - 3; k >= lim; k--) if (ewf[k - 1] < mv) { mv = ewf[k - 1]; kb = k; }
-            if (kb >= 0) PUT_C(kb, inB[perm[kb - 1]], outC[perm[kb]])
+            kb = weakestEdge(ewf, lim - 1, p - 4, 1) + 1;
+            if (kb > 0) PUT_C(kb, inB[perm[kb - 1]], outC[perm[kb]])
         }
-        for (t = 0; t < nb; t++) {
-            if (LSKIP(t, nGP[b])) continue;
+        LSPLIT(nb, nGP[b])
+        LLOOP {
             int pe = pos[lb[t]];
             if (pe >= q) PUT_A(pe, wb[t], outC[perm[pe + 1]])
             else if (pe < p) PUT_C(pe + 1, wb[t], outC[perm[pe + 1]])
         }
-        for (t = 0; t < nc; t++) {
-            if (LSKIP(t, nGS[c])) continue;
+        LSPLIT(nc, nGS[c])
+        LLOOP {
             int pg = pos[lc[t]];
             if (pg > q) PUT_A(pg - 1, inB[perm[pg - 1]], wc[t])
             else if (pg <= p) PUT_C(pg, inB[perm[pg - 1]], wc[t])
         }
         if (swaps && q >= p + 3) { PUT_S(p + 1, q) PUT_S(p, q - 1) }
-        if (swaps && bswOn) for (t = 2; t <= bswN; t++) { n = putBsw(n, p + 1, q, t); n = putBsw(n, p - t + 1, q - t, t); }
+        if (swaps && bswOn) {
+            int d = q - p - 1, c1 = slR[p + 1] >= d && slL[q] >= d, c2 = slR[p] >= d && slL[q - 1] >= d;
+            if (c1 | c2) for (t = 2; t <= bswN; t++) { if (c1) n = putBsw(n, p + 1, q, t); if (c2) n = putBsw(n, p - t + 1, q - t, t); }
+        }
         if (hasCons && rOut) limC += ((double)rSteps * (double)rL - limC) * (1.0 / 64.0);
     } else {
         /* y stands before x: blocks [q..j] | [j+1..p]: new edges perm[q-1]->perm[j+1], x->y, perm[j]->perm[p+1] */
@@ -816,26 +908,32 @@ static int rowEnum(int x, int y, double wxy, int swaps) {
 #define PUT_B(jj, wout, win) { int j_ = (jj); if (stampA[j_] != stampCur && (!hasCons || okB(j_))) { double dC = (op - prefO[j_]) * (prefP[j_] - pq) - (prefO[j_] - oq) * (pp - prefP[j_]); stampA[j_] = stampCur; \
             { float e1 = (wout), e3 = (win); cI[n] = q; cJ[n] = j_; cK[n] = p; cC[n] = dC; cE1[n] = e1; cE2[n] = (float)wxy; cE3[n] = e3; \
                 cD[n] = base + (double)e1 + (double)e3 - (double)ewf[j_] - dC * invBe; n++; } } }
-        for (t = 0; t < 3; t++) {
-            if (q + t <= p - 1) PUT_B(q + t, outA[perm[q + t + 1]], inF[perm[q + t]])
-            if (p - 1 - t >= q) PUT_B(p - 1 - t, outA[perm[p - t]], inF[perm[p - 1 - t]])
+        if (!hasCons || bLo <= bHi) {
+            for (t = 0; t < 3; t++) {
+                if (q + t <= p - 1) PUT_B(q + t, outA[perm[q + t + 1]], inF[perm[q + t]])
+                if (p - 1 - t >= q) PUT_B(p - 1 - t, outA[perm[p - t]], inF[perm[p - 1 - t]])
+            }
+            if (badW > 0 && p - q > 7) {
+                int jb, lim = q + badW;
+                if (lim > p - 4) lim = p - 4;
+                jb = weakestEdge(ewf, q + 3, lim, 0);
+                if (jb >= 0) PUT_B(jb, outA[perm[jb + 1]], inF[perm[jb]])
+                lim = p - 1 - badW;
+                if (lim < q + 3) lim = q + 3;
+                jb = weakestEdge(ewf, lim, p - 4, 1);
+                if (jb >= 0) PUT_B(jb, outA[perm[jb + 1]], inF[perm[jb]])
+            }
+            LSPLIT(na, nGS[a])
+            LLOOP { int j = pos[la[t]] - 1; if (j >= q && j <= p - 1) PUT_B(j, wa[t], inF[perm[j]]) }
+            LSPLIT(nf, nGP[f])
+            LLOOP { int j = pos[lf[t]]; if (j >= q && j <= p - 1) PUT_B(j, outA[perm[j + 1]], wf[t]) }
         }
-        if (badW > 0 && p - q > 7) {
-            int j, jb = -1, lim = q + badW;
-            float mv = 1e30f;
-            if (lim > p - 4) lim = p - 4;
-            for (j = q + 3; j <= lim; j++) if (ewf[j] < mv) { mv = ewf[j]; jb = j; }
-            if (jb >= 0) PUT_B(jb, outA[perm[jb + 1]], inF[perm[jb]])
-            jb = -1; mv = 1e30f; lim = p - 1 - badW;
-            if (lim < q + 3) lim = q + 3;
-            for (j = p - 4; j >= lim; j--) if (ewf[j] < mv) { mv = ewf[j]; jb = j; }
-            if (jb >= 0) PUT_B(jb, outA[perm[jb + 1]], inF[perm[jb]])
-        }
-        for (t = 0; t < na; t++) { int j = pos[la[t]] - 1; if (LSKIP(t, nGS[a])) continue; if (j >= q && j <= p - 1) PUT_B(j, wa[t], inF[perm[j]]) }
-        for (t = 0; t < nf; t++) { int j = pos[lf[t]]; if (LSKIP(t, nGP[f])) continue; if (j >= q && j <= p - 1) PUT_B(j, outA[perm[j + 1]], wf[t]) }
         if (swaps && p < N) PUT_S(q, p + 1)
         if (swaps && q > 1) PUT_S(q - 1, p)
-        if (swaps && bswOn) for (t = 2; t <= bswN; t++) { if (q + t - 1 < p) n = putBsw(n, q, p + 1, t); if (p - t + 1 > q) n = putBsw(n, q - t, p - t + 1, t); }
+        if (swaps && bswOn) {
+            int d = p + 1 - q, c1 = p < N && slR[q] >= d && slL[p + 1] >= d, c2 = q > 1 && slR[q - 1] >= d && slL[p] >= d;
+            if (c1 | c2) for (t = 2; t <= bswN; t++) { if (c1 && q + t - 1 < p) n = putBsw(n, q, p + 1, t); if (c2 && p - t + 1 > q) n = putBsw(n, q - t, p - t + 1, t); }
+        }
     }
 #ifdef LOCAL
     gIter += (ull)n + 4;
@@ -856,7 +954,7 @@ static int cmpSmith(const void *a, const void *b);
  * If y follows x directly, every agent between them in the cheapest order stands against it with x or with y. */
 static void buildPen(void) {
     static int o[SZ];
-    double *I = (double *)malloc(sizeof(double) * (size_t)N * (size_t)N);
+    double *I = (double *)malloc(sizeof(double)*N*N);
     int a, b, c;
     if (!I) { usePen = 0; return; }
     for (a = 0; a < N; a++) o[a] = a;
@@ -871,13 +969,13 @@ static void buildPen(void) {
             int zFirst = getBit(ancs[u], z) || hi[z] < lo[u], zLast = getBit(reach[u], z) || lo[z] > hi[u];
             if (c > a ? zFirst : zLast) d = 0; else if (c > a ? zLast : zFirst) d = 1e30;
         }
-        I[(size_t)a * (size_t)N + (size_t)c] = d;
+        I[a*N +c] = d;
     }
     for (a = 0; a < N; a++) {
-        const double *Ia = I + (size_t)a * (size_t)N;
+        const double *Ia = I + a*N;
         penF[o[a] * SZ + o[a]] = 0;
         for (b = a + 1; b < N; b++) {
-            const double *Ib = I + (size_t)b * (size_t)N;
+            const double *Ib = I + b*N;
             double sum = 0;
             for (c = a + 1; c < b; c++) sum += Ia[c] < Ib[c] ? Ia[c] : Ib[c];
             if (sum > 1e30) sum = 1e30;
@@ -899,7 +997,7 @@ static void priceLocations(double blend){
         float *row=places[x];
         double lowest=1e50;
         for(int t=0;t<n;t++)row[t]=1e30f;
-        int left=lpPos[x]+1,right=fsPos[x]-1;
+        int left=pos[lpAg[x]]+1,right=pos[fsAg[x]]-1;
         if(left<lo[x])left=lo[x];
         if(right>hi[x])right=hi[x];
         for(int k=1;k<=N;k++){
@@ -915,17 +1013,113 @@ static void priceLocations(double blend){
         }
         for(int t=0;t<n;t++)row[t]-=(float)lowest;
     }
-    for(int x=0;x<N;x++)for(int y=x+1;y<N;y++){
-        float best=1e30f;
-        for(int t=0;t<n;t++){
-            float v=places[x][t]+places[y][t];if(v<best)best=v;
+    /* Min-sum messages estimate the cost of extending a job at a given
+     * position. An edge x -> y needs a predecessor at x and a successor
+     * at y. Keep these directions separate for asymmetric gain matrices. */
+    static float field[2][2][SZ][CELLS];
+    for (int outgoing = 0; outgoing < 2; outgoing++)
+        memcpy(field[0][outgoing], places, sizeof(places));
+    for (int step = 1; step <= 2; step++) {
+        for (int outgoing = 0; outgoing < 2; outgoing++) {
+            float (*previous)[CELLS] = field[(step - 1) & 1][outgoing];
+            float (*next)[CELLS] = field[step & 1][outgoing];
+            for (int x = 0; x < N; x++) {
+                float *row = next[x];
+                for (int t = 0; t < n; t++) row[t] = 1e25f;
+                int count = outgoing ? nCandS[x] : nCandP[x];
+                for (int i = 0; i < count; i++) {
+                    int y = outgoing ? candS[x][i] : candP[x][i];
+                    int a = outgoing ? x : y, b = outgoing ? y : x;
+                    float loss = (float)(-arcValue(W[a * SZ + b], lamD) - du[a + 1] - dv[b + 1]);
+                    for (int t = 0; t < n; t++) {
+                        float value = loss + previous[y][t] * gMu;
+                        if (value < row[t]) row[t] = value;
+                    }
+                }
+                /* Only differences between bands matter. An empty list
+                 * gives zero excess everywhere and retains the job's prior. */
+                float low = row[0];
+                for (int t = 1; t < n; t++) if (row[t] < low) low = row[t];
+                for (int t = 0; t < n; t++)
+                    row[t] = places[x][t] + (float)(0.6 / gMu) * (row[t] - low);
+            }
         }
-        double old=penF[x*SZ+y],reverse=penF[y*SZ+x];
-        /* Keep the directed cost difference for reversing the pair itself. */
-        double base=old<reverse?old:reverse;
-        if(base<10){
-            double d=blend*((double)best-base);
-            penF[x*SZ+y]=(float)(old+d);penF[y*SZ+x]=(float)(reverse+d);
+    }
+
+    /* Balance a fractional job-to-band assignment. Every job contributes one
+     * unit. The column capacities count the ranks mapped to each band above,
+     * including the shorter bands when N is not a multiple of n. */
+    static double kernel[SZ][CELLS];
+    double scaling[CELLS], mass[CELLS], bias[CELLS], thermal = 0.1 / N;
+    for (int t = 0; t < n; t++) scaling[t] = 1;
+    for (int x = 0; x < N; x++) {
+        double low = 1e90;
+        for (int t = 0; t < n; t++) {
+            /* Both directed messages include the job's own placement cost. */
+            double v = field[0][0][x][t] + field[0][1][x][t] - places[x][t];
+            kernel[x][t] = v;
+            if (v < low) low = v;
+        }
+        for (int t = 0; t < n; t++)
+            kernel[x][t] = exp(fmax(-45., (low - kernel[x][t]) / thermal));
+    }
+    for (int it = 0; it < 48; it++) {
+        memset(mass, 0, sizeof(mass));
+        for (int x = 0; x < N; x++) {
+            double sum = 0;
+            for (int t = 0; t < n; t++) sum += kernel[x][t] * scaling[t];
+            double inv = 1 / sum;
+            for (int t = 0; t < n; t++) mass[t] += kernel[x][t] * inv;
+        }
+        for (int t = 0; t < n; t++) {
+            int capacity = ((t + 1) * N + n - 1) / n - (t * N + n - 1) / n;
+            scaling[t] = capacity / mass[t];
+        }
+    }
+    for (int t = 0; t < n; t++) bias[t] = -thermal * 0.65 * log(scaling[t]);
+    for (int side = 0; side < 2; side++) for (int x = 0; x < N; x++) {
+        float *row = field[0][side][x];
+        double low = 1e90;
+        for (int t = 0; t < n; t++) {
+            row[t] += (float)bias[t];
+            if (row[t] < low) low = row[t];
+        }
+        for (int t = 0; t < n; t++) row[t] -= (float)low;
+    }
+
+    /* The dot product of two normalized placement profiles measures how
+     * often their directed endpoints can share a band. */
+    static float likelihood[2][SZ][CELLS];
+    double smooth = 0.055 / N;
+    for (int side = 0; side < 2; side++) for (int x = 0; x < N; x++) {
+        float *p = likelihood[side][x];
+        double sum = 0;
+        for (int t = 0; t < n; t++) {
+            p[t] = (float)exp(fmax(-45., -field[0][side][x][t] / smooth));
+            sum += p[t];
+        }
+        for (int t = 0; t < n; t++) p[t] /= (float)sum;
+    }
+    for (int x = 0; x < N; x++) for (int y = x + 1; y < N; y++) {
+        float forward = 1e30f, back = 1e30f;
+        for (int t = 0; t < n; t++) {
+            float v = field[0][0][x][t] + field[0][1][y][t];
+            if (v < forward) forward = v;
+            v = field[0][0][y][t] + field[0][1][x][t];
+            if (v < back) back = v;
+        }
+        double ab = 0, ba = 0;
+        for (int t = 0; t < n; t++) {
+            ab += likelihood[0][x][t] * likelihood[1][y][t];
+            ba += likelihood[0][y][t] * likelihood[1][x][t];
+        }
+        forward = .45 * forward - .55 * smooth * log(n * ab + 1e-40);
+        back = .45 * back - .55 * smooth * log(n * ba + 1e-40);
+        double old = penF[x * SZ + y], reverse = penF[y * SZ + x];
+        double base = old < reverse ? old : reverse;
+        if (base < 10) {
+            penF[x * SZ + y] = (float)(old + blend * (forward - base));
+            penF[y * SZ + x] = (float)(reverse + blend * (back - base));
         }
     }
 }
@@ -940,52 +1134,47 @@ static void insertCand(int *lst, float *val, int *cnt, int cap, int y, float v) 
 }
 static double sdu[SZ + 2], sdv[SZ + 2];  /* the duals in the present scale of the edge values: value + sdu[x] + sdv[y] <= 0 says how far x->y is from ideal */
 static int rcG = -1;                    /* reduced values guide the chains: 0 no, 1 yes, -1 decided from the matrices */
-static void buildCandidates(int global) {
-    int x, y, q;
-    for (x = 0; x < N; x++) {
-        int cnt, p = pos[x], qa, qb;
-        if (global && haveDual && useDual) {
-            /* ranked by reduced cost: how much worse than the best assignment an edge is */
-            cnt = 0;
-            for (y = 0; y < N; y++) if (getBit(canF[x], y)) { u32 w = W[x * SZ + y];
-                insertCand(candS[x], candSW[x], &cnt, kG, y, (float)((double)(w >> 12) * lamD - 2e-6 * (double)(w & 4095) - muD * (double)penF[x * SZ + y] + du[x + 1] + dv[y + 1])); }
-            nGS[x] = cnt;
-            cnt = 0;
-            for (y = 0; y < N; y++) if (getBit(canF[y], x)) { u32 w = W[y * SZ + x];
-                insertCand(candP[x], candPW[x], &cnt, kG, y, (float)((double)(w >> 12) * lamD - 2e-6 * (double)(w & 4095) - muD * (double)penF[y * SZ + x] + du[y + 1] + dv[x + 1])); }
-            nGP[x] = cnt;
-        } else if (global) {
-            cnt = 0;
-            for (y = 0; y < N; y++) if (getBit(canF[x], y)) insertCand(candS[x], candSW[x], &cnt, kG, y, LW[x * SZ + y]);
-            nGS[x] = cnt;
-            cnt = 0;
-            for (y = 0; y < N; y++) if (getBit(canF[y], x)) insertCand(candP[x], candPW[x], &cnt, kG, y, LWT[x * SZ + y]);
-            nGP[x] = cnt;
+/* Both directions use the same ranking. Transposing the accessors swaps
+ * the endpoints in the directed gain, price, and feasibility tables. */
+static inline __attribute__((always_inline)) void buildList(int x, int global, int incoming) {
+    int *ids=incoming?candP[x]:candS[x], *ng=incoming?nGP+x:nGS+x;
+    int *count=incoming?nCandP+x:nCandS+x;
+    float *weights=incoming?candPW[x]:candSW[x];
+    const float *row=(incoming?LWT:LW)+x*SZ;
+    if(global) {
+        int n=0;
+        for(int y=0;y<N;y++) {
+            int a=incoming?y:x,b=incoming?x:y;
+            if(!getBit(canF[a],b))continue;
+            float v=row[y];
+            if(haveDual && useDual){
+                int k=a*SZ+b;u32 w=W[k];
+                v=(float)(arcValue(w,lamD)-muD*(double)penF[k]+du[a+1]+dv[b+1]);
+            }
+            insertCand(ids,weights,&n,kG,y,v);
         }
-        nCandS[x] = nGS[x]; nCandP[x] = nGP[x];
-        if (locW <= 0 || kL <= 0) continue;
-        qa = p - locW < 1 ? 1 : p - locW; qb = p + locW > N ? N : p + locW;
-        cnt = 0;
-        for (q = qa; q <= qb; q++) if (q != p) {
-            float v;
-            int t, dup = 0;
-            y = perm[q]; v = LW[x * SZ + y];
-            if ((cnt == kL && v <= candSW[x][nGS[x] + kL - 1]) || !getBit(canF[x], y)) continue;
-            for (t = 0; t < nGS[x]; t++) if (candS[x][t] == y) { dup = 1; break; }
-            if (!dup) insertCand(candS[x] + nGS[x], candSW[x] + nGS[x], &cnt, kL, y, v);
-        }
-        nCandS[x] += cnt;
-        cnt = 0;
-        for (q = qa; q <= qb; q++) if (q != p) {
-            float v;
-            int t, dup = 0;
-            y = perm[q]; v = LWT[x * SZ + y];
-            if ((cnt == kL && v <= candPW[x][nGP[x] + kL - 1]) || !getBit(canF[y], x)) continue;
-            for (t = 0; t < nGP[x]; t++) if (candP[x][t] == y) { dup = 1; break; }
-            if (!dup) insertCand(candP[x] + nGP[x], candPW[x] + nGP[x], &cnt, kL, y, v);
-        }
-        nCandP[x] += cnt;
+        *ng=n;
     }
+    *count=*ng;
+    if(locW<=0 || kL<=0)return;
+    int low=pos[x]-locW,high=pos[x]+locW,n=0;
+    if(low<1)low=1;
+    if(high>N)high=N;
+    float threshold=-3e38f;
+    for(int q=low;q<=high;q++){
+        int y=perm[q],a=incoming?y:x,b=incoming?x:y;
+        float v=row[y];
+        if(v<=threshold || y==x || !getBit(canF[a],b))continue;
+        int t=0;
+        while(t<*ng && ids[t]!=y)t++;
+        if(t<*ng)continue;
+        insertCand(ids+*ng,weights+*ng,&n,kL,y,v);
+        if(n==kL)threshold=weights[*ng+kL-1];
+    }
+    *count+=n;
+}
+static void buildCandidates(int global){
+    for(int x=0;x<N;x++){buildList(x,global,0);buildList(x,global,1);}
 #ifdef LOCAL
     gIter += (ull)N * (ull)((global ? N : 0) + 2 * locW) * 2 / 4;
 #endif
@@ -998,7 +1187,7 @@ static void buildCandidates(int global) {
 typedef struct { int i, j, k, q, m; double d, c, of; float e1, e2, e3; } ChCand;
 static int chDepth = 12;                  /* how many exchanges a chain may have */
 static int chFirst = 1;                  /* 1: a chain stops at the first row that gives an exchange passing the threshold */
-static double bestOutW[SZ + 1], bestInW[SZ + 1], wMaxAll;
+static double bestOutW[SZ + 1], bestInW[SZ + 1], wMaxAll, wMaxB;   /* wMaxB: the best of all of them (never below 0) */
 static double rcThr = 0.085;
 static void bestEdges(void) {
     int x, t;
@@ -1010,9 +1199,11 @@ static void bestEdges(void) {
         for (t = 0; t < nGP[x]; t++) if ((double)candPW[x][t] > bestInW[x]) bestInW[x] = (double)candPW[x][t];
     }
     bestOutW[N] = 0; bestInW[N] = 0;
-    if (haveDual) { double r = 1.0 / (((double)(Qsum + gRef) + 1e-9) * lamD); for (x = 0; x <= N; x++) { sdu[x] = du[x + 1] * r; sdv[x] = dv[x + 1] * r; } }
+    if (haveDual) { double r = 1.0 / (((double)(Qsum + gRef) + 1e-9) * lamD); for (x = 0; x <= N; x++) { sdu[x] = du[x + 1] * r; sdv[x] = dv[x + 1] * r; if(centeredRanks){sdu[x]+=outgoingBias[x];sdv[x]+=incomingBias[x];} } }
     wMaxAll = -1e300;
     for (x = 0; x < N; x++) if (bestOutW[x] > wMaxAll) wMaxAll = bestOutW[x];
+    wMaxB = 0;
+    for (x = 0; x < N; x++) { if (bestOutW[x] > wMaxB) wMaxB = bestOutW[x]; if (bestInW[x] > wMaxB) wMaxB = bestInW[x]; }
 }
 /* tentative exchange: the order, the prefix sums and the edge values follow, the totals do not */
 static void applyLight(int i, int j, int k, double dC, float e1, float e2, float e3) {
@@ -1046,7 +1237,7 @@ static void bswLight(int i1, int i2, int a, double dC) {
         if (p <= j1 || p >= i2) { pos[x] = p; slL[p] = p - lo0[x]; slR[p] = hi0[x] - p; }
     }
     bkFix(i1, j1); bkFix(i2, j2);
-    if (hasPrec) for (t = 0; t < a; t++) { precMoved(perm[i1 + t], i2 + t); precMoved(perm[i2 + t], i1 + t); }
+    if (hasPrec) for (t = 0; t < a; t++) { precMovedL(perm[i1 + t]); precMovedR(perm[i2 + t]); }
     curG += (ll)(wn >> 12) - (ll)(wo >> 12); curE += (ll)(wn & 4095) - (ll)(wo & 4095); curCost += (ll)dC;
     slack -= dC;
 }
@@ -1096,33 +1287,13 @@ static int pcD = 1;
 #else
 #define pcD 1
 #endif
-static void chTakeS(int a, int b, double dC, double tot) {
-    if (gNoJ == -1 && a == gNoI && b == gNoK) return;     /* the swap that would undo the previous one */
-    if (tot > gBestTot && dC <= slack && (gNoK < 0 || tot > 1e-10 || tot < -1e-10)) {
-        gBestTot = tot; gHave = 1;
-        gBc.i = a; gBc.j = -1; gBc.k = b; gBc.d = tot - gCum; gBc.c = dC;
-        return;
-    }
-    if (gCap) {
-        int u = perm[a], v = perm[b], q2 = -1, cc = N, ff = N;
-        double w = 1e300, of, e;
-        e = (double)LW[perm[a - 1] * SZ + v]; if (a > 1) { w = e; q2 = a - 1; cc = perm[a - 1]; ff = v; }
-        e = (double)LW[v * SZ + perm[a + 1]]; if (e < w) { w = e; q2 = a; cc = v; ff = perm[a + 1]; }
-        e = (double)LW[perm[b - 1] * SZ + u]; if (e < w) { w = e; q2 = b - 1; cc = perm[b - 1]; ff = u; }
-        e = (double)LW[u * SZ + perm[b + 1]]; if (b < N && e < w) { w = e; q2 = b; cc = u; ff = perm[b + 1]; }
-        of = tot - w + (bestOutW[cc] > bestInW[ff] ? bestOutW[cc] : bestInW[ff]);
-        if (of <= gOfThr) return;
-        gTop.i = a; gTop.j = -1; gTop.k = b; gTop.q = q2; gTop.d = tot - gCum; gTop.c = dC; gTop.of = of;
-        gNTop = 1; gOfThr = of;
-    }
-}
-/* a block swap as a step of a chain (j = -4, block length m) */
-static void chTakeB(int i1, int i2, int a, double dC, double tot) {
+static void chTakeSwap(int i1, int i2, int a, double dC, double tot) {
     int j1 = i1 + a - 1, j2 = i2 + a - 1;
-    if (gNoJ == -4 && i1 == gNoI && i2 == gNoK) return;
+    int kind = a == 1 ? -1 : -4;
+    if (gNoJ == kind && i1 == gNoI && i2 == gNoK) return;
     if (tot > gBestTot && dC <= slack && (gNoK < 0 || tot > 1e-10 || tot < -1e-10)) {
         gBestTot = tot; gHave = 1;
-        gBc.i = i1; gBc.j = -4; gBc.k = i2; gBc.m = a; gBc.d = tot - gCum; gBc.c = dC;
+        gBc.i = i1; gBc.j = kind; gBc.k = i2; gBc.m = a; gBc.d = tot - gCum; gBc.c = dC;
         return;
     }
     if (gCap) {
@@ -1134,17 +1305,23 @@ static void chTakeB(int i1, int i2, int a, double dC, double tot) {
         e = (double)LW[perm[j1] * SZ + perm[j2 + 1]]; if (j2 < N && e < w) { w = e; q2 = j2; cc = perm[j1]; ff = perm[j2 + 1]; }
         of = tot - w + (bestOutW[cc] > bestInW[ff] ? bestOutW[cc] : bestInW[ff]);
         if (of <= gOfThr) return;
-        gTop.i = i1; gTop.j = -4; gTop.k = i2; gTop.m = a; gTop.q = q2; gTop.d = tot - gCum; gTop.c = dC; gTop.of = of;
+        gTop.i = i1; gTop.j = kind; gTop.k = i2; gTop.m = a; gTop.q = q2; gTop.d = tot - gCum; gTop.c = dC; gTop.of = of;
         gNTop = 1; gOfThr = of;
     }
 }
 /* all listed exchanges that create x->y, as continuations of the chain so far */
 static void chRow(int x, int y, double wxy) {
-    int n = rowEnum(x, y, wxy, pcD == 2 || (pcD == 1 && hasWin) || (pcD == 3 && hasCons) ? 2 : 0), t;
+    int n = rowEnum(x, y, wxy, pcD == 2 || (pcD == 1 && hasWin) || (pcD == 3 && hasCons) ? 2 : 0), t, rg = rcG > 0 && haveDual;
     for (t = 0; t < n; t++) {
-        if (cJ[t] == -4) chTakeB(cI[t], cK[t], cM[t], cC[t], gCum + cD[t]);
-        else if (cJ[t] < 0) chTakeS(cI[t], cK[t], cC[t], gCum + cD[t]);
-        else chTake(cI[t], cJ[t], cK[t], cC[t], gCum + cD[t], cE1[t], cE2[t], cE3[t]);
+        if (cJ[t] < 0) chTakeSwap(cI[t], cK[t], cJ[t] == -4 ? cM[t] : 1, cC[t], gCum + cD[t]);
+        else {
+            double tot = gCum + cD[t];
+            if (tot <= gBestTot) {            /* no closing exchange: worth a look only if it can be the best continuation */
+                if (!gCap) continue;
+                if (!rg) { float m = cE1[t] < cE2[t] ? cE1[t] : cE2[t]; if (cE3[t] < m) m = cE3[t]; if (tot - (double)m + wMaxB <= gOfThr) continue; }
+            }
+            chTake(cI[t], cJ[t], cK[t], cC[t], tot, cE1[t], cE2[t], cE3[t]);
+        }
     }
 }
 static int chainRepair(int q, double cum, int depth, double thr, int ni, int nj, int nk);
@@ -1156,18 +1333,13 @@ static int chFinish(double cum, int depth, double thr) {
         else applyLight(gBc.i, gBc.j, gBc.k, gBc.c, gBc.e1, gBc.e2, gBc.e3);
         return 1;
     }
-    if (gNTop && gTop.j == -4) {
-        ChCand z = gTop;
-        bswLight(z.i, z.k, z.m, z.c);
-        if (chainRepair(z.q, cum + z.d, depth + 1, thr, z.i, -4, z.k)) return 1;
-        bswLight(z.i, z.k, z.m, -z.c);                                 /* undo */
-        return 0;
-    }
     if (gNTop && gTop.j < 0) {
         ChCand z = gTop;
-        swapLight(z.i, z.k, z.c);
-        if (chainRepair(z.q, cum + z.d, depth + 1, thr, z.i, -1, z.k)) return 1;
-        swapLight(z.i, z.k, -z.c);                                     /* undo */
+        if (z.j == -4) bswLight(z.i, z.k, z.m, z.c);
+        else swapLight(z.i, z.k, z.c);
+        if (chainRepair(z.q, cum + z.d, depth + 1, thr, z.i, z.j, z.k)) return 1;
+        if (z.j == -4) bswLight(z.i, z.k, z.m, -z.c);
+        else swapLight(z.i, z.k, -z.c);
         return 0;
     }
     if (gNTop) {
@@ -1182,7 +1354,7 @@ static int chFinish(double cum, int depth, double thr) {
 }
 /* the edge behind place q is the poor edge of the chain so far (gain cum): look at all exchanges that replace it
  * by a candidate edge, as long as the chain without the poor edge and with the new one would be good enough */
-static int chainRepair(int q, double cum, int depth, double thr, int ni, int nj, int nk) {
+static int extendChain(int q, double cum, int depth, double thr, int ni, int nj, int nk) {
     int c = perm[q], f = perm[q + 1], t, rg = rcG > 0 && haveDual;
     double g0 = cum - (double)ewf[q] - thr;
     gCum = cum; gBestTot = thr; gHave = 0; gNTop = 0; gOfThr = thr;
@@ -1204,12 +1376,81 @@ static int chainRepair(int q, double cum, int depth, double thr, int ni, int nj,
     }
     return chFinish(cum, depth, thr);
 }
+/* A failed repair is only a hint. The outer neighbours and a position bin describe
+ * the local configuration, while the rest of the order and the budget can change.
+ * Retry every eighth matching failure. The active path separately detects loops. */
+#define CHAIN_HISTORY 32
+static int pathArc[CHAIN_HISTORY];
+static double pathMargin[CHAIN_HISTORY];
+static u32 failedChainKey[SZ * SZ], chainRetries;
+static float failedChainMargin[SZ * SZ];
+
+static int chainRepair(int q, double cum, int depth, double thr, int ni, int nj, int nk) {
+    int x = perm[q], y = perm[q + 1], id = x * SZ + y;
+    double margin = cum - thr;
+    int remembered = depth;
+#ifdef LOCAL
+    /* Debug runs can request longer chains. Track only the stored prefix. */
+    if (remembered > CHAIN_HISTORY) remembered = CHAIN_HISTORY;
+#endif
+    for (int j = 1; j < remembered; j++) {
+        if (pathArc[j] == id && pathMargin[j] >= margin) return 0;
+    }
+#ifdef LOCAL
+    if (depth < CHAIN_HISTORY)
+#endif
+    {
+        pathArc[depth] = id;
+        pathMargin[depth] = margin;
+    }
+    u32 key = (u32)(perm[q - 1] + 1) * 0x9e3779b1u ^ (u32)(perm[q + 2] + 1) * 0x85ebca6bu
+            ^ (u32)(q >> 3) * 0xc2b2ae35u;
+    key |= 1;
+    if (depth > 0 && failedChainKey[id] == key && failedChainMargin[id] >= margin && (++chainRetries & 7)) return 0;
+    int result = extendChain(q, cum, depth, thr, ni, nj, nk);
+    if (!result) {
+        failedChainKey[id] = key;
+        failedChainMargin[id] = (float)margin;
+    }
+    return result;
+}
 /* One guided step of the annealing for the candidate edge x->y: one of the listed moves, or none, is drawn with
  * Boltzmann weights.  When none is drawn, a chain is tried that starts with the most promising listed exchange
  * (which may exceed the budget or lose) and is kept if its total gain ends above thr. */
+/* A reversal joins the two selected endpoints and keeps both outside runs intact.
+ * The cost delta sums the flipped pairwise token charges in one pass. */
+static int tryReverse(int a,int b,double threshold){
+    if(b<=a)return 0;
+    int left=perm[a-1],first=perm[a],last=perm[b],right=perm[b+1];
+    u32 old=W[left*SZ+first]+W[last*SZ+right],add=W[left*SZ+last]+W[first*SZ+right];
+    ll g=(int)(add>>12)-(int)(old>>12),e=(int)(add&4095)-(int)(old&4095),dc=0;
+    for(int p=a;p<=b;p++){
+        int x=perm[p],dest=a+b-p;
+        if(dest<lo[x] || dest>hi[x] || pos[lpAg[x]]>=a)return 0;
+        if(p>a){
+            int y=perm[p-1];old=W[y*SZ+x];add=W[x*SZ+y];
+            g+=(int)(add>>12)-(int)(old>>12);e+=(int)(add&4095)-(int)(old&4095);
+            /* Moving x before the earlier jobs replaces their output times its
+             * price with its output times their prices. */
+            dc+=(ll)(dOO[x]*(prefP[p-1]-prefP[a-1])-dPI[x]*(prefO[p-1]-prefO[a-1]));
+        }
+    }
+    if(dc>slack || log1p(g/((double)(Qsum+curG)+1e-9))-2e-6*e-dc*invBe<=threshold)return 0;
+    for(int i=a,j=b;i<j;i++,j--){int x=perm[i];perm[i]=perm[j];perm[j]=x;}
+    ll previous=gRef;setState(perm);noteBest();if(gRef!=previous)bestEdges();
+    return 1;
+}
+
 static int rowStep(int x, int y, double wxy, double thr) {
     int n, t, r;
     double best = -1e300;
+    if(reciprocal){
+        u32 z=(u32)rng();
+        if((z&255)<100){
+            int a=pos[x],b=pos[y];if(a>b){int t=a;a=b;b=t;}
+            if((z&256)?tryReverse(a+1,b,thr):tryReverse(a,b-1,thr))return 1;
+        }
+    }
     n = rowEnum(x, y, wxy, 1);
     if (n == 0) return 0;
     for (t = 0; t < n; t++) if (cC[t] <= slack && cD[t] > best) best = cD[t];
@@ -1234,8 +1475,11 @@ static int rowStep(int x, int y, double wxy, double thr) {
     gNoI = -1; gNoJ = -1; gNoK = -1;
     gCap = 1;
     for (t = 0; t < n; t++) {                 /* with windows, a chain may also start with a swap or a block swap */
-        if (cJ[t] >= 0) chTake(cI[t], cJ[t], cK[t], cC[t], cD[t], cE1[t], cE2[t], cE3[t]);
-        else if (pcS && bswOn) { if (cJ[t] == -4) chTakeB(cI[t], cK[t], cM[t], cC[t], cD[t]); else chTakeS(cI[t], cK[t], cC[t], cD[t]); }
+        if (cJ[t] >= 0) {
+            if (!(rcG > 0 && haveDual)) { float m = cE1[t] < cE2[t] ? cE1[t] : cE2[t]; if (cE3[t] < m) m = cE3[t]; if (cD[t] - (double)m + wMaxB <= gOfThr) continue; }
+            chTake(cI[t], cJ[t], cK[t], cC[t], cD[t], cE1[t], cE2[t], cE3[t]);
+        }
+        else if (pcS && bswOn) chTakeSwap(cI[t], cK[t], cJ[t] == -4 ? cM[t] : 1, cC[t], cD[t]);
     }
     r = chFinish(0.0, 0, thr);
     if (r) chCommit();
@@ -1255,7 +1499,7 @@ static double cT0 = 0.5, cT1 = 0.008;    /* start / end temperature, in units of
 static double cT1m = 0.03;               /* end temperature of the main run when the probe run is too short to tell */
 static int minCalls = 4000;              /* guided steps the probe run needs for that */
 static double cTB0 = 0.05;               /* start temperature when the run continues from the assignment start */
-static double fracP = 0.12;              /* share of the time for the probe run that decides about that start */
+static double fracP = 0.12;              /* share of the time for the probe run that calibrates the main search */
 static int minNB = 40;                   /* smaller instances: several plain runs instead */
 static double cLocW = 0.1;               /* "near" for the local candidate lists, as a fraction of N */
 static double candStep = 0.025;          /* the local lists are rebuilt after this fraction of a run */
@@ -1274,7 +1518,7 @@ static void selfCheck(void) {
     static int seen[SZ];
     ll G, E, C;
     int p, x, e, bad = 0;
-    memset(seen, 0, sizeof(seen));
+    CLEAR(seen);
     for (p = 1; p <= N && !bad; p++) {
         x = perm[p];
         if (x < 0 || x >= N || seen[x] || pos[x] != p) { bad = 1; break; }
@@ -1288,7 +1532,7 @@ static void selfCheck(void) {
             int f = N + 1, l = 0;
             for (e = sStart[x]; e < sStart[x + 1]; e++) { int q = pos[sAdj[e]]; if (q < f) f = q; if (q <= pos[x]) bad = 5; }
             for (e = pStart[x]; e < pStart[x + 1]; e++) { int q = pos[pAdj[e]]; if (q > l) l = q; }
-            if (fsPos[x] != f || lpPos[x] != l) bad = 6;
+            if (pos[fsAg[x]] != f || pos[lpAg[x]] != l) bad = 6;
         }
         for (e = 0; e < M; e++) if (pos[eu[e]] >= pos[ev[e]]) bad = 7;
         fullEval(perm, &G, &E, &C);
@@ -1414,13 +1658,94 @@ static void combineOrders(double until) {
         }
         for(int i=0;i<count;i++){int x=routes[i][t];tokens[i]+=dOO[x];hashes[i]^=salt[x];}
     }
-    int pick=0;
-    for(int i=1;i<count;i++)if(values[layer][i]>values[layer][pick])pick=i;
-    int trial[SZ+2];trial[0]=trial[N+1]=N;
-    for(int t=N-1;t>=0;t--){trial[t+1]=routes[pick][t];pick=ancestry[t][pick];}
-    ll g,e,c;fullEval(trial,&g,&e,&c);
-    double f=objective(g,e,c);
-    if(c<=Bud && f>bestF && verify(trial)){memcpy(bestPerm,trial,(N+2)*sizeof(int));bestF=f;}
+    /* A linearized winner can exceed the budget. Prefixes with another
+     * last job have different cost and gain, so score each terminal job. */
+    unsigned char checked[SZ]={0};
+    int trial[SZ+2];
+    trial[0]=trial[N+1]=N;
+    for(int i=0;i<count;i++){
+        int last=routes[i][N-1],pick=i;
+        if(checked[last])continue;
+        checked[last]=1;
+        for(int t=N-1;t>=0;t--){trial[t+1]=routes[pick][t];pick=ancestry[t][pick];}
+        ll gain,risk,cost;fullEval(trial,&gain,&risk,&cost);
+        double f=objective(gain,risk,cost);
+        if(cost<=Bud && f>bestF && verify(trial)){copyOrder(bestPerm,trial);bestF=f;}
+    }
+}
+
+/* A directed pair has its own cache slot. Remember its four adjacent jobs
+ * and approximate separation so moves elsewhere need not invalidate the slot. */
+static u32 rejected[SZ][SZ];
+static float blockedThreshold[SZ][SZ];
+static inline u32 routeSignature(int x, int y) {
+    int p = pos[x], q = pos[y];
+    u32 h = (u32)(perm[p - 1] + 1) * 0x9e3779b1u ^ (u32)(perm[p + 1] + 1) * 0x85ebca6bu;
+    h ^= (u32)(perm[q - 1] + 1) * 0xc2b2ae35u ^ (u32)(perm[q + 1] + 1) * 0x27d4eb2fu;
+    h ^= (u32)((p - q + SZ) >> 4) * 0x165667b1u;
+    return h | 1u;
+}
+/* Use related successor and predecessor candidates to nominate destination
+ * ranks for displaced jobs. Move the job at each rank to the next selected rank.
+ * Separated ranks have disjoint incoming and outgoing arcs. */
+static int slotTarget(int x,u32 bits){
+    if(bits&1){
+        if(!nCandP[x])return 0;
+        int y=candP[x][rnd32(bits*2654435761u,nCandP[x])];return pos[y]+1;
+    }
+    if(!nCandS[x])return 0;
+    int y=candS[x][rnd32(bits*2654435761u,nCandS[x])];return pos[y]-1;
+}
+static double cycleValue(const int *r,int n,ll *charge){
+    double delta=0,c=0,od[5],pd[5];
+    for(int i=0;i<n;i++){
+        int p=r[i],x=perm[r[i?i-1:n-1]],y=perm[p];
+        if(p<lo[x] || p>hi[x])return -1e90;
+        int l=perm[p-1],h=perm[p+1];
+        delta+=(double)LW[l*SZ+x]+LW[x*SZ+h]-ewf[p-1]-ewf[p];
+        od[i]=dOO[x]-dOO[y];pd[i]=dPI[x]-dPI[y];
+        c+=pd[i]*prefO[p-1]+od[i]*(prefP[N]-prefP[p]);
+    }
+    /* Account for pairs whose output and input prices both change. */
+    for(int i=0;i<n;i++)for(int j=0;j<n;j++)if(r[i]<r[j])c+=od[i]*pd[j];
+    *charge=(ll)c;return c<=slack?delta-c*invBe:-1e90;
+}
+static int cycleAllowed(const int *r,int n){
+    for(int i=0;i<n;i++){
+        int x=perm[r[i]],dest=r[(i+1)%n];
+        for(int e=pStart[x];e<pStart[x+1];e++){
+            int p=pos[pAdj[e]];
+            for(int j=0;j<n;j++)if(r[j]==p){p=r[(j+1)%n];break;}
+            if(p>=dest)return 0;
+        }
+        for(int e=sStart[x];e<sStart[x+1];e++){
+            int p=pos[sAdj[e]];
+            for(int j=0;j<n;j++)if(r[j]==p){p=r[(j+1)%n];break;}
+            if(p<=dest)return 0;
+        }
+    }
+    return 1;
+}
+static int extendSlots(int *r,int n,int maxDepth,int width,double threshold){
+    int x=perm[r[n-1]];
+    for(int t=0;t<width;t++){
+        int p=slotTarget(x,(u32)rng());if(p<1 || p>N || p<lo[x] || p>hi[x])continue;
+        int j=0;while(j<n && abs(p-r[j])>1)j++;if(j<n)continue;
+        r[n]=p;
+        if(n>=2){
+            ll charge=0;
+            if(cycleValue(r,n+1,&charge)>threshold && (!hasPrec || cycleAllowed(r,n+1))){
+                int trial[SZ+2];copyOrder(trial,perm);
+                for(j=0;j<=n;j++)trial[r[(j+1)%(n+1)]]=perm[r[j]];
+                ll gain,risk,cost;fullEval(trial,&gain,&risk,&cost);
+                if(cost<=Bud && objective(gain,risk,cost)-curF-charge*(invBe-invB)>threshold){
+                    ll old=gRef;setState(trial);noteBest();if(old!=gRef)bestEdges();return 1;
+                }
+            }
+        }
+        if(n+1<maxDepth && extendSlots(r,n+1,maxDepth,width,threshold))return 1;
+    }
+    return 0;
 }
 
 static int collect;
@@ -1432,9 +1757,9 @@ static void anneal(double tStart, double tEnd, double T0, double T1) {
     double nextSample=0;
     curT = T0;
     if (N < 2) return;
-    memset(aN, 0, sizeof(aN)); memset(aA, 0, sizeof(aA)); aBin = 0;
+    CLEAR(aN); CLEAR(aA); aBin = 0;
 #ifdef LOCAL
-    memset(fSum, 0, sizeof(fSum)); memset(fCnt, 0, sizeof(fCnt));
+    CLEAR(fSum); CLEAR(fCnt);
 #endif
     for (;;) {
         ull r1, r2;
@@ -1489,16 +1814,47 @@ static void anneal(double tStart, double tEnd, double T0, double T1) {
         if (type < tRow) {
             int x, y, t;
             double w;
+            int pivot=rnd32(a2,N);
+            if(hasPrec && collect && (a1&1023)<36){
+                int ranks[5]={pos[pivot]};
+                if(extendSlots(ranks,1,4,2,0.85*curT*logTab[b2>>20]))continue;
+            }
+            /* An arc with a low reduced value is expensive relative to its
+             * assignment alternatives. Try repairing one of its endpoints. */
+            if (((a1>>2)&255)<(reciprocal?48:150) && !costMode) {
+                int p=pos[pivot]-(int)(!(a1&1));
+                double weakness=ewf[p]+(haveDual?sdu[perm[p]]+sdv[perm[p+1]]:0);
+                u32 bits=b2;
+                for (int k=1;k<3;k++) {
+                    bits=bits*1664525u+1013904223u;
+                    int q=rnd32(bits,N-1)+1;
+                    double score=ewf[q]+(haveDual?sdu[perm[q]]+sdv[perm[q+1]]:0);
+                    if(score<weakness){weakness=score;pivot=(a1&1)?perm[q]:perm[q+1];}
+                }
+            }
             if (a1 & 1) {
-                x = rnd32(a2, N);
+                x = pivot;
                 if (!nCandS[x]) continue;
                 t = rnd32(b1, nCandS[x]); y = candS[x][t]; w = (double)candSW[x][t];
             } else {
-                y = rnd32(a2, N);
+                y = pivot;
                 if (!nCandP[y]) continue;
                 t = rnd32(b1, nCandP[y]); x = candP[y][t]; w = (double)candPW[y][t];
             }
-            if (pos[y] != pos[x] + 1) { aN[aBin]++; aA[aBin] += rowStep(x, y, w, curT * logTab[b2 >> 20]); }
+            if (pos[y] != pos[x] + 1) {
+                u32 key = routeSignature(x, y);
+                double threshold = curT * logTab[b2 >> 20];
+                /* Retry more often when the new draw can accept a larger loss.
+                 * Use low random bits disjoint from the threshold draw. */
+                if (collect && rejected[x][y] == key && (b2 & 255) < 252 &&
+                    (threshold >= blockedThreshold[x][y] || (a2 & 255) < 120)) continue;
+                aN[aBin]++;
+                int success = rowStep(x, y, w, threshold);
+                aA[aBin] += success;
+                if (rejected[x][y] != key || threshold < blockedThreshold[x][y])
+                    blockedThreshold[x][y] = (float)threshold;
+                rejected[x][y] = success ? 0 : key;
+            }
         } else if (type < tBlk) {
             /* move a short block to a near or a random place */
             int s = sizeTab[a1 & 15], a, e, q;
@@ -1547,7 +1903,7 @@ static double calibrate(void) {
 static void edfOrder(int *ord) {
     static int done[SZ], need[SZ];
     int t, x, e;
-    memset(done, 0, sizeof(done));
+    CLEAR(done);
     for (x = 0; x < N; x++) need[x] = pStart[x + 1] - pStart[x];
     for (t = 1; t <= N; t++) {
         int best = -1;
@@ -1612,7 +1968,7 @@ static void smithOrder(int *ord) {
     static char placed[SZ];
     static int need[SZ], bySmith[SZ];
     int t, x, e, i;
-    memset(placed, 0, sizeof(placed));
+    CLEAR(placed);
     for (x = 0; x < N; x++) { need[x] = pStart[x + 1] - pStart[x]; bySmith[x] = x; }
     qsort(bySmith, (size_t)N, sizeof(int), cmpSmith);
     for (t = 1; t <= N; t++) {
@@ -1670,7 +2026,7 @@ static void costDescent(double tLimit) {
         }
         if ((sweeps & 3) == 0 && elapsed() > tLimit) break;
     }
-    memcpy(tmpBuf, perm, sizeof(int) * (size_t)(N + 2));
+    copyOrder(tmpBuf, perm);
     setState(tmpBuf);
 }
 
@@ -1738,7 +2094,7 @@ static void segDescent(double tLimit) {
         }
         if (elapsed() > tLimit) break;
     }
-    memcpy(tmpBuf, perm, sizeof(int) * (size_t)(N + 2));
+    copyOrder(tmpBuf, perm);
     setState(tmpBuf);
 }
 
@@ -1818,7 +2174,7 @@ static int hungarian(int n, const double *cost, int *colOfRow) {
         do {
             int i0 = p[j0], j1 = 0;
             double delta = 1e300;
-            const double *row = cost + (size_t)i0 * (size_t)(n + 1);
+            const double *row = cost + i0*(n+1);
             used[j0] = 1;
             for (j = 1; j <= n; j++) if (!used[j]) {
                 double cur = row[j] - u[i0] - v[j];
@@ -1839,7 +2195,7 @@ static int hungarian(int n, const double *cost, int *colOfRow) {
 /* every agent gets one successor (a dummy node closes the path) at the best total of value - penalty */
 static void assignDuals(double lam) {
     int n = N + 1, i, j;
-    double *cost = (double *)malloc(sizeof(double) * (size_t)(n + 1) * (size_t)(n + 1));
+    double *cost = (double *)malloc(sizeof(double) * (n+1) * (n+1));
     static int col[SZ + 2];
     const double BIG = 1e6;
     if (!cost) return;
@@ -1849,8 +2205,8 @@ static void assignDuals(double lam) {
         if (i == N && j == N) c = BIG;
         else if (i == N) c = (lo[j] <= 1 && pStart[j + 1] == pStart[j]) ? 0.0 : BIG;
         else if (j == N) c = (hi[i] >= N && sStart[i + 1] == sStart[i]) ? 0.0 : BIG;
-        else c = getBit(canF[i], j) ? -((double)(W[i * SZ + j] >> 12) * lam - 2e-6 * (double)(W[i * SZ + j] & 4095)) + (muD * (double)penF[i * SZ + j] < 1e3 ? muD * (double)penF[i * SZ + j] : 1e3) : BIG;
-        cost[(size_t)(i + 1) * (size_t)(n + 1) + (size_t)(j + 1)] = c;
+        else c = getBit(canF[i], j) ? -(arcValue(W[i * SZ + j],lam)) + (muD * (double)penF[i * SZ + j] < 1e3 ? muD * (double)penF[i * SZ + j] : 1e3) : BIG;
+        cost[(i+1)*(n+1)+j+1] = c;
     }
     hungarian(n, cost, col);
     haveDual = 1; lamD = lam;
@@ -1863,7 +2219,7 @@ static int verify(const int *p) {
     static int ps[SZ], seen[SZ];
     int k, i;
     ll G, E, C;
-    memset(seen, 0, sizeof(seen));
+    CLEAR(seen);
     for (k = 1; k <= N; k++) {
         int x = p[k];
         if (x < 0 || x >= N || seen[x]) return 0;
@@ -1882,21 +2238,21 @@ static int verify(const int *p) {
  * from "the first t agents of the present order" only inside a band of 2K-1 places: a bit mask) and the last agent.
  * Windows and precedence are checked exactly and the cost is exact (the tokens so far follow from the set); the gain
  * is linearised as in the annealing.  Layers with more than bsBeam states are cut to the best ones (the state of the
- * present order is always kept), so with a large K this is a beam search inside the neighbourhood. */
+ * present order is exempt from the score cutoff), so larger bands use beam search. */
 #define BS 8192
 #define BHS 32768
 static int bsBeam = 2048, bsK0 = 8, bsStep = 4, bsOn = -1, bsKmax = 28;
 static double bsRes = 0.015;
 static double bsFrac = 0.06, bsOrdThr = 0.8, ordShare;
 static ull bKey[2][BS], bPM[SZ + 2];
-static double bVal[2][BS], bTok[2][BS];
+static double bVal[2][BS];
 static int bHt[BHS], bHst[BHS], bStamp, bsCut;
 static u32 *bBk;
 static int bsOrd[SZ + 2];
 #ifdef LOCAL
 static int bsPasses, bsGains, bsMaxSt; static double bsGainF, bsTime;
 #endif
-static int verify(const int *p);
+
 static int bsPass(int K, double tLim) {
     int W = 2 * K - 1, t, s, cur = 0, cnt = 1, base = 0, b, e;
     ull full = (1ULL << W) - 1;
@@ -1907,18 +2263,18 @@ static int bsPass(int K, double tLim) {
         for (e = pStart[x]; e < pStart[x + 1]; e++) { int d = b - pos[pAdj[e]]; if (d <= W) m |= 1ULL << (W - d); }
         bPM[b] = m;
     }
-    bKey[0][0] = (((1ULL << K) - 1) << 6) | 63; bVal[0][0] = 0; bTok[0][0] = (double)L0;
+    bKey[0][0] = (((1ULL << K) - 1) << 6) | 63; bVal[0][0] = 0;
     bsCut = 0;
     for (t = 0; t < N; t++) {
         int b0 = t - K + 1, nx = cur ^ 1, nc = 0, nb = -1;
         double thr = -1e300;
         u32 *bk = bBk + (size_t)(t + 1) * BS;
-        if ((t & 3) == 0 && elapsed() > tLim) return 0;
+        if ((t & 3) == 0 && elapsed() > tLim) break;
         if (cnt > bsBeam) {
             int hist[64], k;
             double vLo = 1e300, vHi = -1e300, sc;
             for (s = 0; s < cnt; s++) { if (bVal[cur][s] < vLo) vLo = bVal[cur][s]; if (bVal[cur][s] > vHi) vHi = bVal[cur][s]; }
-            memset(hist, 0, sizeof(hist)); sc = 63.999 / (vHi - vLo + 1e-300);
+            CLEAR(hist); sc = 63.999 / (vHi - vLo + 1e-300);
             for (s = 0; s < cnt; s++) hist[(int)((bVal[cur][s] - vLo) * sc)]++;
             for (k = 63, s = 0; k > 0 && s + hist[k] < bsBeam; k--) s += hist[k];
             thr = vLo + (double)k / sc; bsCut = 1;
@@ -1928,11 +2284,12 @@ static int bsPass(int K, double tLim) {
 #endif
         bStamp++;
         for (s = 0; s < cnt; s++) {
-            double v = bVal[cur][s], T;
+            double v = bVal[cur][s], skippedO = 0, skippedP = 0;
+            int previous = N, first = N;
             ull k0, mask, fr;
             int lb, la, z, rmax;
             if (v < thr && s != base) continue;
-            k0 = bKey[cur][s]; mask = k0 >> 6; lb = (int)(k0 & 63); la = lb == 63 ? N : perm[b0 + lb - 1]; T = bTok[cur][s];
+            k0 = bKey[cur][s]; mask = k0 >> 6; lb = (int)(k0 & 63); la = lb == 63 ? N : perm[b0 + lb - 1];
             z = __builtin_ctzll(~mask); rmax = z ? z + K - 1 : 0;
             for (fr = (~mask & full) | (1ULL << W); fr; fr &= fr - 1) {
                 int r = __builtin_ctzll(fr), x, i;
@@ -1944,17 +2301,30 @@ static int bsPass(int K, double tLim) {
                 if (b < 1) continue;
                 if (b > N) break;
                 x = perm[b];
-                if (t + 1 < lo0[x] || t + 1 > hi0[x]) continue;
+                /* The suffix keeps its reference order. Moving x to its front
+                 * changes three arcs and the token charges between x and
+                 * the skipped jobs. At a fixed (mask,last) this is equivalent
+                 * to ranking prefixes, and across masks it accounts for all
+                 * remaining jobs before pruning the beam. */
+                nv = v;
+                if (previous != N) {
+                    ull suffixBits = (fr & (fr-1)) | (1ULL << (W+1));
+                    int nextPos = b0 + __builtin_ctzll(suffixBits), next = nextPos > N ? N : perm[nextPos];
+                    nv += (double)LW[la*SZ+x] + LW[x*SZ+first] + LW[previous*SZ+next]
+                        - LW[la*SZ+first] - LW[previous*SZ+x] - LW[x*SZ+next]
+                        - (dOO[x]*skippedP - dPI[x]*skippedO)*invBe;
+                } else first=x;
+                previous=x; skippedO+=dOO[x]; skippedP+=dPI[x];
+                if (t + 1 < lo[x] || t + 1 > hi[x]) continue;
                 need = bPM[b] >> (W - r);
                 if ((mask & need) != need) continue;
                 nk = (((mask | (1ULL << r)) >> 1) << 6) | (ull)r;
-                nv = v + (double)LW[la * SZ + x] - dPI[x] * T * invBe;
                 h = (u32)((nk * 0x9E3779B97F4A7C15ULL) >> 40) & (BHS - 1);
                 while (bHst[h] == bStamp && bKey[nx][bHt[h]] != nk) h = (h + 1) & (BHS - 1);
                 if (bHst[h] != bStamp) {
                     if (nc == BS) continue;
                     bHst[h] = bStamp; bHt[h] = i = nc++;
-                    bKey[nx][i] = nk; bVal[nx][i] = nv; bTok[nx][i] = T + dOO[x]; bk[i] = (u32)s << 6 | (u32)r;
+                    bKey[nx][i] = nk; bVal[nx][i] = nv; bk[i] = (u32)s << 6 | (u32)r;
                 } else { i = bHt[h]; if (nv > bVal[nx][i]) { bVal[nx][i] = nv; bk[i] = (u32)s << 6 | (u32)r; } }
                 if (s == base && b == t + 1) nb = i;
             }
@@ -1962,23 +2332,32 @@ static int bsPass(int K, double tLim) {
         if (!nc) return 0;
         cur = nx; cnt = nc; base = nb;
     }
-    for (s = 0, t = 1; t < cnt; t++) if (bVal[cur][t] > bVal[cur][s]) s = t;
-    for (t = N; t >= 1; t--) { u32 w = bBk[(size_t)t * BS + s]; bsOrd[t] = perm[t - K + (int)(w & 63)]; s = (int)(w >> 6); }
-    bsOrd[0] = N; bsOrd[N + 1] = N;
-    {
-        ll G, E, C;
-        double f0 = objective(curG, curE, curCost), f1;
-        fullEval(bsOrd, &G, &E, &C);
-        f1 = objective(G, E, C);
-        if (C > Bud || f1 <= f0 + 1e-12) return 0;
+    /* A partially explored layer can still contain profitable complete orders.
+     * All unplaced jobs keep their reference order. Verify the suffix windows,
+     * the token budget and the nonlinear gain before accepting it. */
+    if (!t) return 0;
+    for (int trial=0; trial<6 && trial<cnt; trial++) {
+        int used[SZ] = {0}, end=t;
+        for (s=0, b=1; b<cnt; b++) if (bVal[cur][b]>bVal[cur][s]) s=b;
+        if (bVal[cur][s] <= 1e-13) return 0;
+        bVal[cur][s]=-1e300;
+        for (b=t; b>=1; b--) {
+            u32 w=bBk[(size_t)b*BS+s];
+            int rank=b-K+(int)(w&63);
+            bsOrd[b]=perm[rank]; used[rank]=1; s=(int)(w>>6);
+        }
+        for (b=1; b<=N; b++) if (!used[b]) bsOrd[++end]=perm[b];
+        bsOrd[0]=bsOrd[N+1]=N;
+        ll G,E,C;
+        fullEval(bsOrd,&G,&E,&C);
+        double gain=objective(G,E,C)-objective(curG,curE,curCost);
+        if (gain <= 1e-12 || C>Bud || !verify(bsOrd)) continue;
 #ifdef LOCAL
-        bsGains++; bsGainF += f1 - f0;
-        if (!verify(bsOrd)) { fprintf(stderr, "ERROR: the polish produced an invalid order (K=%d)\n", K); exit(3); }
+        bsGains++; bsGainF+=gain;
 #endif
+        setState(bsOrd); noteBest(); return 1;
     }
-    setState(bsOrd);
-    noteBest();
-    return 1;
+    return 0;
 }
 /* passes with growing K until the time is up; a larger K is tried while passes still gain or the layers are not cut */
 static void bsPolish(double tLim) {
@@ -2009,28 +2388,39 @@ static void bsPolish(double tLim) {
 #define BN 28
 static int windowStart, jobs, path[BN], choices[BN+1][BN+1], incoming[BN+1][BN+1], loDepth[BN], hiDepth[BN];
 static u32 required[BN];
-static double edgeLoss[BN+1][BN+1], inversion[BN][BN], limitLoss, baseLoss, sliceEnd;
-static double inversionBudget;
+static int cutPos[BN+1];
+static int fragmentLen[BN];
+static double edgeLoss[BN+1][BN+1], limitLoss, baseLoss, sliceEnd;
+static ll inversion[BN][BN], inversionBudget;
 static int gainEdge[BN+1][BN+1];
+static double fixedQuality, windowLambda;
+static int allFit;
+static u32 overdue[SZ+1];
 static ull memoKey[8192];
-static double memoLoss[8192], memoInversions[8192];
+static double memoLoss[8192];
+static ll memoInversions[8192];
 static int memoGain[8192];
 static int visits, finished;
 
-static void searchWindow(int last, u32 remaining, int depth,double spent, double inv, int gain) {
-    if (spent >= limitLoss || inv > inversionBudget || finished) return;
+static void searchWindow(int last, u32 remaining, int depth,int offset,double spent, ll inv, int gain) {
+    if (spent >= limitLoss || inv > inversionBudget || finished || (remaining & overdue[offset])) return;
     if ((++visits&127)==0 && elapsed()>=sliceEnd) { finished=1; return; }
     if (!remaining) {
         spent+=edgeLoss[last][jobs];
         if (spent<limitLoss) {
             int trial[SZ+2]; ll g,e,c;
-            memcpy(trial,perm,(N+2)*sizeof(int));
-            for (int i=0;i<jobs;i++) trial[windowStart+i]=perm[windowStart+path[i]];
+            copyOrder(trial, perm);
+            int dst = windowStart;
+            for (int i = 0; i < jobs; i++) {
+                int j = path[i], len = fragmentLen[j];
+                memcpy(trial + dst, perm + cutPos[j], len * sizeof(int));
+                dst += len;
+            }
             fullEval(trial,&g,&e,&c);
             double f=objective(g,e,c);
             if (f>bestF && c<=Bud && verify(trial)) {
                 bestF = f;
-                memcpy(bestPerm, trial, (N + 2) * sizeof(int));
+                copyOrder(bestPerm, trial);
                 limitLoss = baseLoss - (f - curF);
             }
         }
@@ -2038,8 +2428,17 @@ static void searchWindow(int last, u32 remaining, int depth,double spent, double
     }
     ull key=((ull)remaining<<5)+last+1;
     int h=(int)((key*0x9E3779B97F4A7C15ULL)>>51);
-    if (memoKey[h] == key && gain == memoGain[h] &&
-        inv >= memoInversions[h] && spent >= memoLoss[h]) return;
+    if (memoKey[h] == key && (allFit || inv >= memoInversions[h])) {
+        int dg = memoGain[h] - gain;
+        /* Two prefixes at (remaining,last) have identical suffix costs.
+         * Concavity bounds the smaller of the possible log-quality gains
+         * by dg / finalQuality at the appropriate extreme. */
+        double maxQ = fixedQuality + memoGain[h];
+        if (dg > 0) maxQ += 100000.0 * (jobs - depth + 1);
+        double penalty = (memoLoss[h] - spent) + windowLambda * dg;
+        if ((dg == 0 && spent >= memoLoss[h]) ||
+            (maxQ > 0 && penalty + 1e-12 <= dg / maxQ)) return;
+    }
     memoKey[h]=key; memoLoss[h]=spent; memoInversions[h]=inv; memoGain[h]=gain;
     u32 dest=remaining|(1u<<jobs);
     double bound=spent;
@@ -2062,32 +2461,55 @@ static void searchWindow(int last, u32 remaining, int depth,double spent, double
         int x=choices[last][t];
         double v=spent+edgeLoss[last][x];
         if (v>=limitLoss) break;
-        if (!(remaining&(1u<<x)) || (remaining&required[x]) || depth<loDepth[x] || depth>hiDepth[x]) continue;
+        if (!(remaining&(1u<<x)) || (remaining&required[x]) || offset<loDepth[x] || offset>hiDepth[x]) continue;
         u32 rest=remaining^(1u<<x);
-        double charge=0;
+        ll charge=0;
         for (u32 m=rest;m;m&=m-1) charge+=inversion[x][__builtin_ctz(m)];
         path[depth] = x;
-        searchWindow(x, rest, depth + 1, v + charge, inv + charge, gain + gainEdge[last][x]);
+        searchWindow(x, rest, depth + 1, offset + fragmentLen[x], v + charge*invB, inv + charge, gain + gainEdge[last][x]);
     }
 }
 
-static void refineWindow(int start, int n, double end) {
-    double cost[(BN+2)*(BN+2)], lam=1.0/((double)(Qsum+curG)+1e-9);
-    int col[BN+2];
-    windowStart=start; jobs=n; sliceEnd=end;
+/* The nodes of this subproblem are consecutive fragments. Every internal
+ * arc is fixed. A fragment's output and input price are sums over its jobs.
+ * Its first position must satisfy the window of every job at its offset. */
+static void refineFragments(int n, double end) {
+    double cost[(BN+2)*(BN+2)], lam = 1.0 / ((double)(Qsum + curG) + 1e-9);
+    int col[BN+2], head[BN+1], tail[BN+1], owner[SZ+2];
+    ll outputs[BN], prices[BN];
+    int start = cutPos[0];
+    windowStart = start; jobs = n; sliceEnd = end;
+    for (int i = 0; i < n; i++) {
+        int a = cutPos[i], b = cutPos[i+1];
+        head[i] = perm[a]; tail[i] = perm[b-1]; fragmentLen[i] = b-a;
+        outputs[i] = prefO[b-1]-prefO[a-1]; prices[i] = prefP[b-1]-prefP[a-1];
+        loDepth[i] = 0; hiDepth[i] = N; required[i] = 0;
+        for (int p = a; p < b; p++) {
+            int x = perm[p], offset = start + p-a;
+            if (lo[x]-offset > loDepth[i]) loDepth[i] = lo[x]-offset;
+            if (hi[x]-offset < hiDepth[i]) hiDepth[i] = hi[x]-offset;
+            owner[p] = i;
+            for (int e = pStart[x]; e < pStart[x+1]; e++) {
+                int q = pos[pAdj[e]];
+                if (q >= start && q < a) required[i] |= 1u << owner[q];
+            }
+        }
+        for (int j = 0; j < i; j++)
+            if (required[i] & (1u << j)) required[i] |= required[j];
+    }
+    tail[n] = perm[start-1]; head[n] = perm[cutPos[n]];
     for (int i=0;i<=n;i++) {
-        int x=perm[i<n?start+i:start-1];
-        if (i<n) { required[i]=0; loDepth[i]=lo[x]-start; hiDepth[i]=hi[x]-start; }
+        int x=tail[i];
+
         for (int j=0;j<=n;j++) {
-            int y=perm[start+j]; u32 w=W[x*SZ+y];
+            int y=head[j]; u32 w=W[x*SZ+y];
             gainEdge[i][j]=(int)(w>>12);
-            double c=2e-6*(w&4095)-lam*(w>>12);
+            double c=-arcValue(w,lam);
             if (i==j || (x!=N && y!=N && !getBit(canF[x],y))) c=1e4;
             cost[(i+1)*(n+2)+j+1]=c;
             if (i<n && j<n) {
-                if (getBit(ancs[x],y)) required[i]|=1u<<j;
-                double d=dOO[x]*dPI[y]-dOO[y]*dPI[x];
-                inversion[i][j]=d>0 && !getBit(reach[x],y) && hi[x]>=lo[y]?d*invB:0;
+                ll d = outputs[i]*prices[j] - outputs[j]*prices[i];
+                inversion[i][j]=d > 0 && !(required[j] & (1u << i)) && hiDepth[i] >= loDepth[j] + fragmentLen[j] ? d : 0;
             }
         }
     }
@@ -2109,18 +2531,188 @@ static void refineWindow(int start, int n, double end) {
         incoming[j][t]=i;
     }
     limitLoss=edgeLoss[n][0]+edgeLoss[n-1][n];
-    double startInv=0;
+    ll startInv=0;
     for (int i=0;i<n;i++) {
         if (i) limitLoss+=edgeLoss[i-1][i];
         for (int j=i+1;j<n;j++) startInv+=inversion[i][j];
     }
-    limitLoss += startInv;
+    limitLoss += (double)startInv * invB;
     baseLoss = limitLoss;
     /* The rest of the route has fixed token cost for this window. */
-    inversionBudget = startInv + slack * invB + 1e-10;
-    memset(memoKey,0,sizeof(memoKey)); visits=finished=0;
-    searchWindow(n,(1u<<n)-1,0,0,0,0);
+    inversionBudget = startInv + (Bud - curCost);
+    fixedQuality = (double)(Qsum + curG) + 1e-9 - gainEdge[n][0] - gainEdge[n-1][n];
+    windowLambda = lam;
+    ll worst = 0;
+    for (int i=0;i<n;i++) {
+        if(i)fixedQuality -= gainEdge[i-1][i];
+        for(int j=0;j<i;j++)worst += inversion[i][j] + inversion[j][i];
+    }
+    allFit = worst <= inversionBudget;
+    int width = cutPos[n] - start;
+    memset(overdue, 0, (width+1)*sizeof(*overdue));
+    for(int i=0;i<n;i++)if(hiDepth[i]<width)overdue[hiDepth[i]+1] |= 1u<<i;
+    for(int i=1;i<=width;i++)overdue[i] |= overdue[i-1];
+    CLEAR(memoKey); visits=finished=0;
+    searchWindow(n,(1u<<n)-1,0,0,0,0,0);
 }
+
+static void refineWindow(int start, int n, double end) {
+    for (int i = 0; i <= n; i++) cutPos[i] = start+i;
+    refineFragments(n, end);
+}
+
+/* Cut preferentially where saved routes disagree or the current arc has
+ * a poor reduced value. Explore the order of the fragments from the best
+ * known complete route. Each short slice can return an improved route. */
+static void groupSearch(double end) {
+    int bag[SZ], next[SZ], votes[SZ];
+    for (int it = 0; elapsed() < end; it++) {
+        int n = 10 + it % 9;
+        if (n > N) n = N;
+        int span = n + 2 + rnd32((u32)rng(), 35);
+        if (span > N) span = N;
+        int a = 1 + rnd32((u32)rng(), N-span+1), b = a+span;
+        setState(bestPerm);
+        memset(votes+a, 0, span*sizeof(int));
+        for (int h = 0; samples && h < 4; h++) {
+            const unsigned short *route = routes[rnd32((u32)rng(), samples)];
+            for (int p = 1; p < N; p++) next[route[p-1]] = route[p];
+            next[route[N-1]] = N;
+            for (int p = a+1; p < b; p++) votes[p] += next[perm[p-1]] != perm[p];
+        }
+        cutPos[0] = a; cutPos[n] = b;
+        int live = 0;
+        for (int p = a+1; p < b; p++) bag[live++] = p;
+        for (int j = 1; j < n; j++) {
+            int pick = 0;
+            double best = -1e90;
+            for (int t = 0; t < 4; t++) {
+                int idx = rnd32((u32)rng(), live), p = bag[idx];
+                double value = (double)votes[p]/N - ewf[p-1];
+                if (haveDual) value -= sdu[perm[p-1]] + sdv[perm[p]];
+                if (value > best) { best = value; pick = idx; }
+            }
+            int p = bag[pick], k = j;
+            bag[pick] = bag[--live];
+            while (p < cutPos[k-1]) { cutPos[k] = cutPos[k-1]; k--; }
+            cutPos[k] = p;
+        }
+        double stop = elapsed() + 0.0003;
+        refineFragments(n, stop < end ? stop : end);
+    }
+}
+
+/* Each maximal run of shared arcs stays intact. A common prefix ends at p
+ * exactly when the first p incumbent jobs have maximum donor rank p.
+ * Consecutive common prefixes therefore delimit the same set in both orders.
+ * Two optional boundary jobs let the exact search also change the joins. */
+static void refineDisagreements(double end){
+    if(!samples)return;
+    int rank[SZ],next[SZ],boundary[SZ+2];
+    int offset=rnd32((u32)rng(),samples),stride=samples%37?37:1;
+    ull seen[1024]={0};
+    setState(bestPerm);
+    for(int pass=0;pass<samples && elapsed()<end;pass++){
+        const unsigned short *donor=routes[(offset+pass*stride)%samples];
+        for(int j=0;j<N;j++){
+            rank[donor[j]]=j+1;
+            next[donor[j]]=j+1<N?donor[j+1]:N;
+        }
+        int first=1,furthest=0,cuts=0;
+        boundary[0]=1;
+        for(int p=1;p<=N;p++){
+            int x=perm[p];
+            if(rank[x]>furthest)furthest=rank[x];
+            if(p<N && next[x]!=perm[p+1])boundary[++cuts]=p+1;
+            if(furthest!=p)continue;
+            if(p>first){
+                if(boundary[cuts]!=p+1)boundary[++cuts]=p+1;
+                const int width=22;
+                int left=cuts>width?rnd32((u32)rng(),cuts-width+1):0;
+                int right=cuts>width?left+width:cuts;
+                if(right-left>=3){
+                    int n=0;
+                    if(!left && first>1)cutPos[n++]=first-1;
+                    for(int j=left;j<=right;j++)cutPos[n++]=boundary[j];
+                    if(right==cuts && p<N)cutPos[n++]=p+2;
+                    ull key=0xcbf29ce484222325ULL;
+                    for(int j=0;j<n;j++)key=(key^(unsigned)cutPos[j])*0x100000001b3ULL;
+                    unsigned k=(unsigned)(key^(key>>36))&1023;
+                    if(seen[k]!=key){
+                        seen[k]=key;
+                        double now=elapsed(),before=bestF;
+                        if(now>=end)return;
+                        refineFragments(n-1,fmin(end,now+.00024));
+                        if(bestF>before){
+                            setState(bestPerm);memset(seen,0,sizeof(seen));break;
+                        }
+                    }
+                }
+            }
+            first=p+1;cuts=0;boundary[0]=first;
+        }
+    }
+}
+
+/* Grow a prefix from one feasible order and retain the relative order of
+ * remaining jobs from the other. Consecutive cuts move exactly one job.
+ * A Fenwick tree gives the token charge of crossing all surviving jobs
+ * before it. The linked list gives the three changed arcs. */
+static void splicePrefixes(const int *donor, const int *base) {
+    int next[SZ], prev[SZ], rank[SZ], trial[SZ+2];
+    ll outputs[SZ+1], prices[SZ+1], gain, risk, cost;
+    fullEval(base, &gain, &risk, &cost);
+    outputs[0] = prices[0] = 0;
+    for (int i=1; i<=N; i++) {
+        int x=base[i];
+        rank[x]=i; next[base[i-1]]=x; prev[x]=base[i-1];
+        outputs[i]=outputs[i-1]+OO[x]; prices[i]=prices[i-1]+PI[x];
+    }
+    next[base[N]]=N;
+    for (int i=N; i>0; i--) {
+        int lower=i-(i&-i);
+        outputs[i]-=outputs[lower]; prices[i]-=prices[lower];
+    }
+    for (int i=1; i<N; i++) {
+        int x=donor[i], at=rank[x], head=next[N], left=prev[x], right=next[x];
+        if (x!=head) {
+            int last=donor[i-1];
+            u32 old=W[last*SZ+head]+W[left*SZ+x]+W[x*SZ+right];
+            u32 add=W[last*SZ+x]+W[x*SZ+head]+W[left*SZ+right];
+            gain+=(int)(add>>12)-(int)(old>>12);
+            risk+=(int)(add&4095)-(int)(old&4095);
+            ll out=0, price=0;
+            for (int j=at-1; j; j-=j&-j) { out+=outputs[j]; price+=prices[j]; }
+            cost+=OO[x]*price-PI[x]*out;
+        }
+        for (int j=at; j<=N; j+=j&-j) { outputs[j]-=OO[x]; prices[j]-=PI[x]; }
+        next[left]=right; prev[right]=left;
+        if (x!=head && cost<=Bud && objective(gain,risk,cost)>bestF) {
+            memcpy(trial,donor,(i+1)*sizeof(int));
+            int p=i;
+            for (int y=next[N]; y!=N; y=next[y]) trial[++p]=y;
+            trial[N+1]=N;
+            if (verify(trial)) {
+                bestF=objective(gain,risk,cost);
+                copyOrder(bestPerm,trial);
+            }
+        }
+    }
+}
+static void trySplices(double end) {
+    if (!samples) return;
+    int donor[SZ+2], base[SZ+2];
+    donor[0]=donor[N+1]=N;
+    int offset=rnd32((u32)rng(),samples);
+    for (int t=0; t<samples && elapsed()<end; t++) {
+        int slot=(offset+t)%samples;
+        for (int j=1; j<=N; j++) donor[j]=routes[slot][j-1];
+        copyOrder(base,bestPerm);
+        splicePrefixes(donor,base);
+        splicePrefixes(base,donor);
+    }
+}
+
 
 static void printOrder(const int *p) {
     static char out[SZ * 8];
@@ -2210,6 +2802,18 @@ int main(void) {
     }
     locW = cLocW > 0 ? (int)(cLocW * N) + 4 : 0;
 
+    /* Strong reciprocal interactions produce many nearby alternatives.
+     * Estimate it with the centered covariance of the two directed gains.
+     * The reverse move still scores both directions of every changed internal arc. */
+    if (hasCons && N >= 40) {
+        double sum=0, sq=0, cross=0; int pairs=0, step=(N+47)/48;
+        for (int x=0;x<N;x+=step) for (int y=x+step;y<N;y+=step) {
+            double u=W[x*SZ+y]>>12, v=W[y*SZ+x]>>12;
+            sum+=u+v; sq+=u*u+v*v; cross+=u*v; pairs++;
+        }
+        double meanTerm=sum*sum/(2*pairs), spread=sq-meanTerm;
+        if (spread>0 && 2*cross-meanTerm>0.55*spread) {reciprocal=1;kG=KG;}
+    }
     if (N <= 20) {
         for (i = 0; i < N; i++) {
             exPred[i] = 0;
@@ -2239,7 +2843,7 @@ int main(void) {
         /* a second, cheapest-first start; keep the cheaper of the two */
         static int alt[SZ + 2];
         ll c1 = curCost;
-        memcpy(start, perm, sizeof(int) * (size_t)(N + 2));
+        copyOrder(start, perm);
         smithOrder(alt);
         alt[0] = N; alt[N + 1] = N;
         setState(alt);
@@ -2283,10 +2887,10 @@ int main(void) {
         fprintf(stderr, "cost phase: cost %lld B %lld reached=%d at t=%.3f\n", curCost, Bud, curCost <= Bud, elapsed());
 #endif
         costMode = 0;
-        memcpy(start, perm, sizeof(int) * (size_t)(N + 2));
+        copyOrder(start, perm);
         setState(start);
     }
-    if (curCost <= Bud) { memcpy(safe, perm, sizeof(int) * (size_t)(N + 2)); haveSafe = 1; }
+    if (curCost <= Bud) { copyOrder(safe, perm); haveSafe = 1; }
 
     if (haveSafe) {
         haveBest = 0;
@@ -2326,7 +2930,7 @@ int main(void) {
                     double lam = 1.0 / ((double)Qsum + gEst * gs + 1e-9), vLo = 1e300, vHi = -1e300, so = 0, qo = 0, si = 0, qi = 0, d;
                     for (x = 0; x < N; x++) { bo[x] = -1e300; bi[x] = -1e300; }
                     for (x = 0; x < N; x++) for (y = 0; y < N; y++) if (x != y) {
-                        double v = (double)(W[x * SZ + y] >> 12) * lam - 2e-6 * (double)(W[x * SZ + y] & 4095);
+                        double v = arcValue(W[x * SZ + y],lam);
                         if (v < vLo) vLo = v;
                         if (v > vHi) vHi = v;
                         if (v > bo[x]) bo[x] = v;
@@ -2341,7 +2945,7 @@ int main(void) {
 #endif
                 }
             }
-            /* a short probe run, then decide whether the assignment start is worth using */
+            /* Calibrate the main search and retain the best feasible probe route. */
             tNow = elapsed();                /* the probe starts when the lists are ready (its hot part was lost before) */
             if (fracP > 0) anneal(tNow, tNow + (tl - tNow) * fracP, scale * cT0, scale * cT1);
             if (fracP > 0) {
@@ -2373,9 +2977,13 @@ int main(void) {
             }
             {
                 double ta, tq;
-                setState(safe);
+                /* Continue from the best feasible probe order using the updated assignment prices. */
+                setState(bestPerm);
+                estimateBias(1.0 / (Qsum + curG + 1e-9));
+                if (centeredRanks) fillLW();
                 ta = elapsed(); tq = tl - (tl - ta) * (qFr + (bsOn ? bsFrac : 0.0));
                 collect=1;
+                if (reciprocal) { t0m *= 1.6; t1m *= 1.5; }
                 anneal(ta, tq, t0m, t1m);
                 collect=2;
 #ifdef LOCAL
@@ -2406,15 +3014,15 @@ int main(void) {
 #endif
     if (haveSafe && haveBest && N>=40) {
         const double end=tl+0.08;
-        /* Switch wall guards only after the complete original schedule.
-         * Any spare processor time resumes from its verified incumbent. */
-        wallExtra=2.68;
+
+
         setState(bestPerm);
         double now=elapsed();
         if (now<tl-0.10) anneal(now,tl,scale*0.04,scale*0.004);
         setState(bestPerm);
         invBe=invB;  /* Rank complete archive paths at the scoring price. */
         combineOrders(end);
+        trySplices(fmin(end,elapsed()+0.025));
         for (int pass=0;elapsed()<end;pass++) {
             int n=14+3*(pass%5);
             setState(bestPerm);
@@ -2423,6 +3031,17 @@ int main(void) {
             refineWindow(start,n,slice<end?slice:end);
         }
     }
+    if (haveBest && haveSafe && N > 10) {
+        double end = tl + 0.112;
+        if (N <= BN) {
+            setState(bestPerm);
+            refineWindow(1, N, end);
+        } else groupSearch(end);
+    }
+    /* Keep the completed search result. Spend at most 10 ms beyond its
+     * planned deadline, within the same five-second limit. */
+    if(haveSafe && haveBest && samples && N>=40)
+        refineDisagreements(tl+.122);
     if (haveBest && verify(bestPerm)) printOrder(bestPerm);
     else if (haveSafe) printOrder(safe);
     else printOrder(haveBest ? bestPerm : start);

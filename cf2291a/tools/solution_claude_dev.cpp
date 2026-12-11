@@ -79,7 +79,7 @@ typedef unsigned int u32;
 #define KC (KG + KL)
 static int kG = KG, kL = KL;
 #define TIME_LIMIT 4.82     /* seconds of processor time used out of 5 */
-#define WALL_EXTRA 1.18     /* ... but never more than TIME_LIMIT + WALL_EXTRA seconds of real time */
+#define WALL_EXTRA 2.68     /* ... but never more than TIME_LIMIT + WALL_EXTRA seconds of real time (7.5 s; 6.0 s cut starved tests short) */
 
 /* ------------------------------------------------------------------ instance */
 static int N, M;
