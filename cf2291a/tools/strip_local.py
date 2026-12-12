@@ -160,6 +160,58 @@ if len(txt.encode()) + txt.count('\n') >= 65536 or len(txt.encode()) >= 64000:
     compact = {'ZI': 'Z', 'db_': 'X', 'ZS': 'Y'}
     assert not set(compact.values()).intersection(tokens.findall(txt))
     txt = tokens.sub(lambda m: compact.get(m[0], m[0]), txt)
+# Last resort: rename the program's own identifiers to the shortest free names, most frequent first. Aliases of our
+# own identifiers are expanded first, so their #define lines go too. The mapping is one-to-one over the whole file and
+# skips keywords, library names and every identifier that comes from a header, so the compiled code does not change
+# (check: the .text section of the object file is identical before and after).
+if len(txt.encode()) + txt.count('\n') >= 65536 or len(txt.encode()) >= 64000:
+    keywords = set("""auto break case char const continue default do double else enum extern float for goto if inline int long
+        register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false
+        and or not xor bitand bitor compl and_eq or_eq xor_eq not_eq asm new delete this class public private protected
+        template typename namespace using operator friend virtual explicit mutable try catch throw nullptr constexpr
+        decltype noexcept alignas alignof char16_t char32_t thread_local static_assert export concept requires module import
+        co_await co_yield co_return final override define include ifdef ifndef endif elif undef pragma defined line error""".split())
+    external = set("""stdio stdlib string math time emmintrin h main malloc calloc realloc free qsort abs exit abort atoi atof atoll
+        getenv memset memcpy memmove sprintf fprintf printf fwrite fread stdin stdout stderr log exp sqrt fabs pow fmin fmax
+        log1p clock clock_t CLOCKS_PER_SEC size_t NULL always_inline""".split())
+    def foreign(w):
+        return w in keywords or w in external or w.startswith('_')
+    lines = txt.split('\n')
+    alias = {}
+    keep = []
+    for l in lines:
+        m = re.match(r'#define (\w+) (\w+)$', l)
+        if m and not foreign(m[2]):
+            alias[m[1]] = m[2]
+        else:
+            keep.append(l)
+    txt = '\n'.join(keep)
+    txt = tokens.sub(lambda m: alias.get(m[0], m[0]), txt)
+    head, body = txt.split('\n', 1)              # the comment line at the top stays
+    counts = {}
+    for t in tokens.findall(body):
+        if t[0] not in '"\'' and not foreign(t):
+            counts[t] = counts.get(t, 0) + 1
+    used = set(tokens.findall(body))
+    def names():
+        first = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+        for c in first:
+            yield c
+        for c in first:
+            for d in first + '0123456789':
+                yield c + d
+        for c in first:
+            for d in first + '0123456789':
+                for e in first + '0123456789':
+                    yield c + d + e
+    gen = names()
+    rename = {}
+    for w in sorted(counts, key=lambda w: (-counts[w], w)):
+        n = next(gen)
+        while foreign(n) or (n in used and n not in counts):
+            n = next(gen)
+        rename[w] = n
+    txt = head + '\n' + tokens.sub(lambda m: rename.get(m[0], m[0]), body)
 # Check the judge limit even if line endings become CR LF.
 assert len(txt.encode()) + txt.count('\n') < 65536, 'too long with CR LF: %d bytes' % (len(txt.encode()) + txt.count('\n'))
 assert len(txt.encode()) < 64000, 'too long for Codeforces: %d bytes' % len(txt.encode())

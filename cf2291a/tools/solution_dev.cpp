@@ -90,7 +90,7 @@ typedef unsigned int u32;
 #define KC (KG + KL)
 static int reciprocal;  /* strong forward/reverse gain correlation */
 static int kG = 8, kL = KL;
-#define TIME_LIMIT 4.82     /* seconds of processor time used out of 5 */
+#define TIME_LIMIT 4.76     /* seconds of processor time used out of 5 (v32: 60 ms more margin; the last phase ends at TIME_LIMIT + 0.122) */
 #define WALL_EXTRA 2.68     /* Wall-time allowance above each CPU deadline, shared by all search phases. */
 
 /* ------------------------------------------------------------------ instance */
@@ -2714,6 +2714,128 @@ static void trySplices(double end) {
 }
 
 
+/* Starting order by beam search over whole orders.  Layer t holds at most bmW partial orders of t agents; a child
+ * appends one agent that may stand at place t+1 (window, all predecessors placed; an agent whose window ends here is
+ * forced).  Candidates: the 16 best successors of the last agent, the next agents in cheapest-first order and in
+ * deadline order.  Of children with the same set and the same last agent only the best is kept (dominance).
+ * Rank = linearised gain so far - cost so far - the cross cost of the rest at the present token count + the best
+ * incoming edge of every agent not yet placed.  The best complete order that meets the budget replaces the safe
+ * start when its F is higher (+0.01 % on 15 large instances, 12 seeds: level with the plain start). */
+static int bmW = 300;
+static double bmT = 0.3, bmF;
+typedef struct { ull set[8], h; double val, tok, pir, opt; int ps, ph, last; } BmNode;
+/* moves the k best of a[0..n-1] (by v, descending) to the front */
+static void bmSelect(int *a, int n, int k, const double *v) {
+    int l = 0, r = n - 1;
+    while (l < r) {
+        double p = v[a[(l + r) >> 1]];
+        int i = l, j = r;
+        while (i <= j) {
+            while (v[a[i]] > p) i++;
+            while (v[a[j]] < p) j--;
+            if (i <= j) { int s = a[i]; a[i] = a[j]; a[j] = s; i++; j--; }
+        }
+        if (k <= j) r = j; else if (k >= i) l = i; else break;
+    }
+}
+static int beamBuild(int *out, double tLim) {
+    static ull zob[SZ];
+    static int bySm[SZ], byHi[SZ], succ[SZ][16], nsucc[SZ];
+    static double bestIn[SZ];
+    double lam = haveDual ? lamD : 1.0 / ((double)(Qsum + curG) + 1e-9), bf = -1e300;
+    int BW = bmW, cap = BW * 24, hsz = 1, cnt = 1, stamp = 0, t, x, y, ok = 0;
+    while (hsz < 2 * cap) hsz <<= 1;
+    for (x = 0; x < N; x++) {
+        ull z = (ull)(x + 7) * 0x9E3779B97F4A7C15ULL;
+        z ^= z >> 29; z *= 0xBF58476D1CE4E5B9ULL; zob[x] = z ^ (z >> 32); bySm[x] = x; byHi[x] = x;
+    }
+    qsort(bySm, (size_t)N, sizeof(int), cmpSmith);
+    for (x = 1; x < N; x++) { int v = byHi[x], j = x; while (j > 0 && hi[byHi[j - 1]] > hi[v]) { byHi[j] = byHi[j - 1]; j--; } byHi[j] = v; }
+    for (x = 0; x < N; x++) {
+        float val[16];
+        int n = 0;
+        bestIn[x] = 0;
+        for (y = 0; y < N; y++) if (y != x && getBit(canF[y], x)) { double v = arcValue(W[y * SZ + x], lam); if (v > bestIn[x]) bestIn[x] = v; }
+        for (y = 0; y < N; y++) if (getBit(canF[x], y)) insertCand(succ[x], val, &n, 16, y, (float)arcValue(W[x * SZ + y], lam));
+        nsucc[x] = n;
+    }
+    BmNode *cur = (BmNode *)malloc(sizeof(BmNode) * (size_t)BW), *nxt = (BmNode *)malloc(sizeof(BmNode) * (size_t)BW);
+    double *cs = (double *)malloc(sizeof(double) * (size_t)cap);
+    int *cp = (int *)malloc(sizeof(int) * (size_t)cap * 3), *cx = cp + cap, *sel = cx + cap;
+    ull *ck = (ull *)malloc(sizeof(ull) * (size_t)cap);
+    int *ht = (int *)calloc((size_t)hsz * 2, sizeof(int)), *hs = ht + hsz;
+    int *bPar = (int *)malloc(sizeof(int) * (size_t)BW * (size_t)(N + 1) * 2), *bLast = bPar + (size_t)BW * (size_t)(N + 1);
+    if (!cur || !nxt || !cs || !cp || !ck || !ht || !bPar) return 0;
+    memset(cur, 0, sizeof(BmNode));
+    cur[0].last = N; cur[0].tok = (double)L0;
+    for (x = 0; x < N; x++) { cur[0].pir += dPI[x]; cur[0].opt += bestIn[x]; }
+    for (t = 0; t < N; t++) {
+        int nc = 0, p = t + 1, keep, s, i;
+        if ((t & 7) == 0 && elapsed() > tLim) break;
+        stamp++;
+        for (s = 0; s < cnt; s++) {
+            BmNode *nd = &cur[s];
+            int cand[48], nca = 0, sc, k;
+            while (nd->ph < N && getBit(nd->set, byHi[nd->ph])) nd->ph++;
+            while (nd->ps < N && getBit(nd->set, bySm[nd->ps])) nd->ps++;
+            if (nd->ph < N && hi[byHi[nd->ph]] < p) continue;
+            if (nd->ph < N && hi[byHi[nd->ph]] == p) cand[nca++] = byHi[nd->ph];
+            else {
+                if (nd->last < N) for (k = 0; k < nsucc[nd->last]; k++) cand[nca++] = succ[nd->last][k];
+                sc = 0;
+                for (k = nd->ps; k < N && sc < 24 && nca < 44; k++) { int z = bySm[k]; if (getBit(nd->set, z)) continue; sc++; if (lo[z] <= p) { cand[nca++] = z; if (sc >= 3 && nca >= 20) break; } }
+                sc = 0;
+                for (k = nd->ph; k < N && sc < 8 && nca < 48; k++) { int z = byHi[k]; if (getBit(nd->set, z)) continue; sc++; if (lo[z] <= p) cand[nca++] = z; if (sc >= 2) break; }
+            }
+            for (k = 0; k < nca; k++) {
+                int z = cand[k], e, okp = 1;
+                ull key;
+                double g, score;
+                u32 h;
+                if (getBit(nd->set, z) || lo[z] > p || hi[z] < p) continue;
+                for (e = pStart[z]; e < pStart[z + 1]; e++) if (!getBit(nd->set, pAdj[e])) { okp = 0; break; }
+                if (!okp) continue;
+                key = (nd->h ^ zob[z]) * 0x100000001B3ULL + (ull)z;
+                g = nd->val + (nd->last < N ? arcValue(W[nd->last * SZ + z], lam) : 0.0) - dPI[z] * nd->tok * invB;
+                score = g - (nd->pir - dPI[z]) * (nd->tok + dOO[z]) * invB + nd->opt - bestIn[z];
+                h = (u32)(key >> 20) & (u32)(hsz - 1);
+                while (hs[h] == stamp && ck[ht[h]] != key) h = (h + 1) & (u32)(hsz - 1);
+                if (hs[h] == stamp) { i = ht[h]; if (score > cs[i]) { cs[i] = score; cp[i] = s; cx[i] = z; } continue; }
+                if (nc >= cap) continue;
+                hs[h] = stamp; ht[h] = nc; ck[nc] = key; cs[nc] = score; cp[nc] = s; cx[nc] = z; nc++;
+            }
+        }
+        if (!nc) break;
+        for (i = 0; i < nc; i++) sel[i] = i;
+        keep = nc < BW ? nc : BW;
+        if (nc > BW) bmSelect(sel, nc, BW, cs);
+        for (i = 0; i < keep; i++) {
+            int c = sel[i], z = cx[c];
+            BmNode *nd = &nxt[i], *pa = &cur[cp[c]];
+            *nd = *pa;
+            setBit(nd->set, z); nd->h ^= zob[z];
+            nd->val += (pa->last < N ? arcValue(W[pa->last * SZ + z], lam) : 0.0) - dPI[z] * pa->tok * invB;
+            nd->tok += dOO[z]; nd->pir -= dPI[z]; nd->opt -= bestIn[z]; nd->last = z;
+            bPar[(size_t)(t + 1) * BW + i] = cp[c]; bLast[(size_t)(t + 1) * BW + i] = z;
+        }
+        { BmNode *tm = cur; cur = nxt; nxt = tm; }
+        cnt = keep;
+    }
+    if (t == N) for (int s = 0; s < cnt && s < 64; s++) {
+        int trial[SZ + 2], b = s, q;
+        ll G, E, C;
+        double f;
+        for (q = N; q >= 1; q--) { trial[q] = bLast[(size_t)q * BW + b]; b = bPar[(size_t)q * BW + b]; }
+        trial[0] = trial[N + 1] = N;
+        fullEval(trial, &G, &E, &C);
+        f = objective(G, E, C);
+        if (C <= Bud && f > bf && verify(trial)) { bf = f; copyOrder(out, trial); ok = 1; }
+    }
+    bmF = bf;
+    free(cur); free(nxt); free(cs); free(cp); free(ck); free(ht); free(bPar);
+    return ok;
+}
+
 static void printOrder(const int *p) {
     static char out[SZ * 8];
     int k, n = 0;
@@ -2785,6 +2907,8 @@ int main(void) {
       if ((s = getenv("BSSTEP")) != NULL) bsStep = atoi(s);
       if ((s = getenv("BSKMAX")) != NULL && atoi(s) <= 29) bsKmax = atoi(s);
       if ((s = getenv("BSORD")) != NULL) bsOrdThr = atof(s);
+      if ((s = getenv("BMW")) != NULL) bmW = atoi(s);
+      if ((s = getenv("BMT")) != NULL) bmT = atof(s);
       if ((s = getenv("BSRES")) != NULL) bsRes = atof(s); }
 #endif
     readInput();
@@ -2946,6 +3070,17 @@ int main(void) {
                 }
             }
             /* Calibrate the main search and retain the best feasible probe route. */
+            if (bmW > 0) {
+                /* a second start built by beam search; the probe below begins from the better of the two */
+                static int bo[SZ + 2];
+#ifdef LOCAL
+                double f0 = curF, tb = elapsed();
+#endif
+                if (beamBuild(bo, elapsed() + bmT) && bmF > curF) { setState(bo); noteBest(); }
+#ifdef LOCAL
+                fprintf(stderr, "BEAM W %d F %.6f safe %.6f time %.3f\n", bmW, bmF, f0, elapsed() - tb);
+#endif
+            }
             tNow = elapsed();                /* the probe starts when the lists are ready (its hot part was lost before) */
             if (fracP > 0) anneal(tNow, tNow + (tl - tNow) * fracP, scale * cT0, scale * cT1);
             if (fracP > 0) {
